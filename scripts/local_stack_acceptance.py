@@ -55,6 +55,8 @@ ERROR_CODES = frozenset({
     'vector_not_on_disk', 'tenant_index_missing', 'semantic_ca_file_invalid',
 })
 _COMPONENTS = SERVICES | {'odoo_seed', 'odoo_init', 'doctor', 'quiesce', 'resume-admission'}
+_RECOVERY_STAGES = frozenset({'isolation', 'prepare', 'unapproved', 'review_binding',
+                              'approve', 'apply', 'independent_readback', 'native_replay'})
 _STATES = frozenset({'created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead'})
 _HEALTH = frozenset({'healthy', 'unhealthy', 'starting'})
 _EXCEPTION = re.compile(r'(?:^|\s)(?:[A-Za-z_][A-Za-z0-9_]*\.)*('
@@ -274,7 +276,24 @@ def exercise_stack(run, result: dict, *, sleep=time.sleep) -> None:
     runtime("quiesce")
     idle = runtime("doctor", extra=("--require-idle",))
     assert idle.get("idle") is True and idle.get("admission_locked") is True
-    result["recovery"] = probe("recovery")
+    try:
+        result["recovery"] = probe("recovery")
+    except subprocess.CalledProcessError as error:
+        # Capture only a known checkpoint before compose logs displace the
+        # helper output. Never upload raw output or exception messages.
+        marker = "FORGEFLOW_WORKBENCH_RECOVERY_PROBE="
+        for line in (error.stdout or "")[-4096:].splitlines():
+            if not line.startswith(marker):
+                continue
+            try:
+                failure = json.loads(line.removeprefix(marker))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(failure, dict) and failure.get("ok") is False:
+                step = failure.get("stage")
+                if isinstance(step, str) and step in _RECOVERY_STAGES:
+                    result["recovery_stage"] = step
+        raise
     assert result["recovery"].get("checks") and all(v is True for v in result["recovery"]["checks"].values())
     assert result["recovery"].get("approved_plans") == 1 and result["recovery"].get("actions", 0) > 0
     assert result["recovery"].get("real_provider_requests") == 0

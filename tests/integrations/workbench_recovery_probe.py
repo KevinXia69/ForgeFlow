@@ -64,7 +64,8 @@ def probe():
         assert status == 200, "http_plan_prepare_failed"
         prepared = json.loads(raw)
         assert prepared["actions"] and prepared["action_count"] == len(prepared["actions"])
-        assert any(action["type"] == "create_purchase_order" for action in prepared["actions"])
+        assert sum(action["quantity"] for action in prepared["actions"]
+                   if action["type"] == "create_purchase_order") == 12
         plan_id = prepared["plan_id"]
         review = read(f"/api/odoo20/plans/{plan_id}")
         for field in ("plan_id", "plan_version", "plan_digest", "action_digest", "actions"):
@@ -93,8 +94,13 @@ def probe():
         checks["stale_review_rejected_without_decision"] = True
         STAGE = "approve"
         status, raw, _ = request(f"/api/odoo20/plans/{plan_id}/approve", method="POST", body=approval)
-        assert status == 200 and json.loads(raw)["state"] == "approved"
-        assert business_state() == before
+        assert status == 200
+        approved = json.loads(raw)
+        assert approved["state"] == "approved" and approved["plan_id"] == plan_id
+        # Approval queues execution. Even with source polling paused, the
+        # dispatcher may already have written the approved order by this point.
+        assert approved["execution"]["effect_id"]
+        assert approved["execution"]["ticket_id"] == prepared["task"]["ticket_id"]
         decisions = adapter.search_read("forgeflow.decision_record", [("plan_id", "=", plan_id)],
                                         ["approver_id", "caller_id", "plan_hash"])
         assert len(decisions) == 1
@@ -105,6 +111,7 @@ def probe():
                                  body={"idempotency_key": "installer-synthetic-recovery"})
         assert status == 200, "http_plan_apply_failed"
         applied = json.loads(raw)
+        assert applied["ticket_id"] == prepared["task"]["ticket_id"]
         assert applied["state"] == "succeeded" and applied["verification"] == "verified"
         assert business_state() != before
         STAGE = "independent_readback"

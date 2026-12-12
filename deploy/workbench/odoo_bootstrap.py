@@ -138,7 +138,8 @@ def seed(odoo_env, config: dict) -> dict:
     business["mrp.routing.workcenter"].create({
         "name": "Synthetic assembly", "bom_id": bom.id, "workcenter_id": workcenter.id,
         "time_mode": "manual", "time_cycle_manual": 5})
-    business["stock.quant"]._update_available_quantity(finished, warehouse.lot_stock_id, 3)
+    # Keep stock on the component only. The cancelled order below needs a
+    # confirmed replacement for all 12 units, without unallocated finished stock.
     business["stock.quant"]._update_available_quantity(component, warehouse.lot_stock_id, 20)
 
     due = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(days=21)
