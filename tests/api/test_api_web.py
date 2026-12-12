@@ -29,7 +29,8 @@ def test_root_serves_a_console(settings: Settings) -> None:
         # The React workbench is built; assets are served below /app/.
         assert "/app/assets/" in html
     else:
-        assert 'id="login-form"' in html
+        assert 'id="app-panel"' in html
+        assert 'id="login-form"' not in html
         assert "/static/app.js" in html
     assert 'name="referrer" content="no-referrer"' in html
 

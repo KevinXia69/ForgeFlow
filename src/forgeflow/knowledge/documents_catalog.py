@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..superagent.store import ControlStore
+from ..control.store import ControlStore
 from .documents import (
     DocumentBlock,
     DocumentError,
@@ -152,21 +152,10 @@ class DocumentCatalog:
     # -- lifecycle -----------------------------------------------------------
     def mark_indexed(self, *, tenant_id: str, source_path: str, generation: str,
                      document_id: str | None = None, version: int | None = None) -> None:
-        # A publication can finish after another upload or a withdrawal. Only
-        # the exact document revision represented by its vectors becomes ready.
-        query = (
-            "UPDATE knowledge_documents SET indexed_generation=%s, indexed_at=now(), "
-            "published_generation=%s WHERE tenant_id=%s AND source_path=%s "
-            "AND status='ready' AND withdrawn_at IS NULL")
-        params: list = [generation, generation, tenant_id, source_path]
-        if document_id is not None:
-            query += " AND id=%s"
-            params.append(document_id)
-        if version is not None:
-            query += " AND version=%s"
-            params.append(version)
-        with self.store.transaction() as cursor:
-            cursor.execute(query, tuple(params))
+        from ..semantic.index import mark_document_indexed
+
+        mark_document_indexed(self.store, tenant_id=tenant_id, source_path=source_path,
+                              generation=generation, document_id=document_id, version=version)
 
     def clear_index_state(self, *, tenant_id: str, source_path: str) -> None:
         with self.store.transaction() as cursor:

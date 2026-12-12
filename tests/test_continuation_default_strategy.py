@@ -9,7 +9,7 @@ import pytest
 from investigation_support import EVENT, make_case
 
 from forgeflow.api.settings import create_settings
-from forgeflow.investigation import runtime
+from forgeflow.api import continuation_workbench as runtime
 from forgeflow.investigation.continuation import DEFAULT_REPLY_ALLOWANCE
 from forgeflow.investigation.policy import PartialPolicy
 from forgeflow.investigation.service import InvestigationService

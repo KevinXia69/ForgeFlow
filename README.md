@@ -12,23 +12,30 @@ traceable workflow.
 [Benchmark results](#benchmark-results) ·
 [One recovery case](#one-recovery-case) ·
 [Architecture](#architecture) ·
-[Source setup](#source-setup)
+[Source setup](#source-setup) ·
+[中文](README.zh-CN.md)
 
 ![The ForgeFlow workbench home screen](docs/images/local-workbench-home.png)
 
-*The same workbench runs on the hosted review environment and in a local installation.*
+*Try the hosted demo or start an independent installation on your computer.*
 
 ## Hosted or local
 
-ForgeFlow runs in two forms with the same core product loop:
+Open the workbench directly, with no account, password or invitation code.
+The hosted demo gives each browser profile its own case history. A local
+installation opens the same operator workspace for browsers on that computer.
 
 | Mode | Best for | Data and model |
 | --- | --- | --- |
-| **Hosted workbench** | Reviewing the product without installing Docker | Project-provided access credentials and a preconfigured model |
+| **Hosted workbench** | Reviewing the product without installing Docker | Shared demo company, separate browser workspaces and a preconfigured model |
 | **Local installation** | Running the workbench on your own computer | Your own Odoo 20, PostgreSQL and Qdrant data; your own provider keys |
 
-The hosted and local instances do not share data. Both use the same case,
-investigation, planning, approval, execution and independent-readback workflow.
+Use synthetic data on the public site. Visitors share the demonstration ERP,
+so approved changes can affect what others see. Clearing browser cookies or
+resetting the demo can end access to earlier cases. Local data stays separate.
+
+Start with the [three examples](docs/en/workbench-guide.md) to explore
+procurement policy, product specifications and a historical recovery case.
 
 ```text
 Investigate → Prepare a plan → Review and approve → Execute → Read back and verify
@@ -36,52 +43,28 @@ Investigate → Prepare a plan → Review and approve → Execute → Read back 
 
 ## Install locally
 
-### One-command installation
+Start Docker with Linux containers and Compose v2. [Download and extract the
+current source](https://github.com/KevinXia69/ForgeFlow/archive/refs/heads/main.zip)
+or clone this repository. Open the launcher inside the extracted directory.
 
-On macOS or Linux:
+| Platform | Start or reopen |
+| --- | --- |
+| macOS | Open [Start-ForgeFlow.command](installer/Start-ForgeFlow.command) |
+| Windows | Open [Start-ForgeFlow.cmd](installer/Start-ForgeFlow.cmd) |
+| Linux | Run `bash installer/start.sh` |
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/KevinXia69/ForgeFlow/main/install.sh | bash
-```
+The launcher builds the application and Odoo addon from this source tree, using the local Docker build cache on subsequent runs. Initial setup opens a private loopback page for provider configuration. When setup finishes, open [the local workbench](http://127.0.0.1:17800/app/). The workbench opens directly on each visit.
 
-On Windows PowerShell:
+To stop the application while retaining its data, use `bash installer/stop.sh` on macOS or Linux, or `installer/Stop-ForgeFlow.cmd` on Windows. See the [installation guide](docs/LOCAL_INSTALL.md) for provider settings, storage and backups.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/KevinXia69/ForgeFlow/main/install.ps1 | iex"
-```
-
-The command downloads the release, verifies its SHA-256 checksum, installs under
-`~/ForgeFlow` (or `%USERPROFILE%\ForgeFlow`) and starts the one-time setup page.
-Set `FORGEFLOW_HOME` to choose another directory.
-
-**Docker is required** and must be running in Linux-container mode. Use Docker
-Desktop on Windows or macOS, or Docker Engine with Compose v2 on Linux. No host
-Python or Node.js installation is required for the release package.
-
-### Release packages
-
-| Computer | Release package | Start after extracting the complete package |
-| --- | --- | --- |
-| Windows | [ForgeFlow-v3.11.0-Windows.zip](https://github.com/KevinXia69/ForgeFlow/releases/download/v3.11.0/ForgeFlow-v3.11.0-Windows.zip) | Double-click `Start-ForgeFlow.cmd` |
-| macOS | [ForgeFlow-v3.11.0-macOS.zip](https://github.com/KevinXia69/ForgeFlow/releases/download/v3.11.0/ForgeFlow-v3.11.0-macOS.zip) | Open `Start-ForgeFlow.command` |
-| Linux | [ForgeFlow-v3.11.0-Linux.zip](https://github.com/KevinXia69/ForgeFlow/releases/download/v3.11.0/ForgeFlow-v3.11.0-Linux.zip) | Run `bash start.sh` |
-
-The launcher opens a private one-time setup page. Choose a chat provider, enter
-your own service keys, save the generated invitation code, and wait for the local
-services to become ready. Then sign in at
-**[127.0.0.1:17800/app/](http://127.0.0.1:17800/app/)**.
-
-First startup pulls the published images or, if unavailable, builds the bundled
-source fallback. It needs internet access and may take several minutes. The
-installer includes source and does not require a private registry account.
-
-See the [installation guide](docs/LOCAL_INSTALL.md) for requirements, provider
-configuration, data retention and troubleshooting.
+Use the launchers in this checkout for direct entry. The [v3.11.0 release
+archives](https://github.com/KevinXia69/ForgeFlow/releases/tag/v3.11.0) predate
+this change.
 
 ### Bring your own service keys
 
-The hosted workbench provides its configured default model for reviewers. A local
-installation uses the user's accounts:
+The hosted demo provides a default model. During local setup, configure the
+providers that will serve your installation.
 
 | Service | Choose or provide | Used for |
 | --- | --- | --- |
@@ -162,7 +145,15 @@ The investigation runtime can produce structured plan requests. CP-SAT solves th
 numerical constraints, and the controlled execution path applies the approved
 actions.
 
-Source entry points:
+Manual reports and source scans share one recovery task per purchase
+cancellation cycle. If investigation stops after a clarification, a new
+worker reloads the original business object and inputs, rechecks permissions
+and submits its result against the current assignment. When a write outcome
+is unknown, the system reconciles the original operation before any retry.
+
+[Recovery checks](tests/test_worker_recovery.py) · [Architecture and migration](docs/en/technical-guide.md)
+
+[Task recovery](src/forgeflow/superagent/engine.py) ·
 [Router and workers](src/forgeflow/superagent/workers.py) ·
 [Plan preparation, execution, and verification](src/forgeflow/superagent/plan_effects.py) ·
 [API and workbench operations](src/forgeflow/api/app.py)
@@ -185,7 +176,7 @@ reranking services.
 | Capability | Included workflow |
 | --- | --- |
 | Ask with evidence | Stream an assistant answer, attach a temporary file or supported image, and open versioned source citations |
-| Build a knowledge base | Upload enterprise material, inspect parsing status and original blocks, and retrieve published documents within the signed-in scope |
+| Build a knowledge base | Upload enterprise material, inspect parsing status and original blocks, and retrieve documents authorized for this workspace |
 | Try the three examples | Ask about procurement policy, inspect a reviewed parameter comparison, or explore the clearly labeled historical synthetic recovery case |
 | Inspect ERP facts | Look up supported purchasing, sales, inventory, BOM and manufacturing records in the local Odoo instance |
 | Investigate disruptions | Follow source events and tracked tasks through evidence collection and recovery preparation |
@@ -204,10 +195,14 @@ which is read-only.
 
 ## Stop, update keys and preserve your data
 
-- **Stop:** run `Stop-ForgeFlow.cmd` on Windows or `bash stop.sh` on macOS/Linux. The launcher drains active work and preserves all named Docker volumes.
-- **Resume:** run the same start launcher. Existing installation identity and data are reused; startup is not a factory reset.
-- **Change keys:** run `Start-ForgeFlow.cmd -Configure` or `bash start.sh --configure`. Leave an existing key blank to retain it; changing chat provider requires its key.
-- **Upgrade:** stop the old installation successfully, back up its named volumes, and follow the new release's migration notes before starting its package. There is no automatic database rollback. Do not delete volumes to fix a startup error.
+- Stop with `installer/Stop-ForgeFlow.cmd` on Windows or `bash installer/stop.sh`
+  on macOS/Linux. This drains active work and keeps named Docker volumes.
+- Resume with the same launcher. It reuses the installation identity and data.
+- Update keys with `installer/Start-ForgeFlow.cmd -Configure` or
+  `bash installer/start.sh --configure`. Leave a key blank to retain it.
+- Before upgrading, drain the old workers and back up all volumes. Keep the
+  operator binding and session secret. The new [worker migration](migrations/control/027_worker_binding.sql)
+  runs during startup. Do not run old and new consumers concurrently.
 
 [Operations and troubleshooting](docs/LOCAL_INSTALL.md#stop-resume-and-upgrade).
 
@@ -225,7 +220,7 @@ git clone https://github.com/KevinXia69/ForgeFlow.git
 cd ForgeFlow
 
 cp .env.example .env
-uv sync --frozen --extra planning
+uv sync --frozen --extra planning --extra dsh-sdk
 
 (
   cd web
@@ -235,9 +230,11 @@ uv sync --frozen --extra planning
 )
 ```
 
-The frontend build is written to `web/dist` and is served under `/app/` by the
-API. These steps prepare the source checkout and frontend assets; they do not
-initialize the local ERP, control database or knowledge index.
+The build writes `web/dist`. The Docker build copies those assets into the
+API image at `/app/`. For a development checkout, run `npm run dev` inside
+`web/` while the local API is running. The development server proxies
+`/api/` to port 8000. Use the [Docker launchers](#install-locally) to
+initialize the local ERP, control database and knowledge index.
 
 ### Runtime configuration
 
@@ -253,7 +250,6 @@ Set the API configuration in the process environment before starting it:
 | Setting | Purpose |
 | --- | --- |
 | `FORGEFLOW_SESSION_SECRET` | Session signing secret, at least 32 characters |
-| `FORGEFLOW_INVITE_CODES` | Comma-separated invitation codes, each at least 16 characters |
 | `FORGEFLOW_DEPLOYMENT` | Deployment mode; use `local` for local development |
 | `FORGEFLOW_SECURE_COOKIE` | Use `false` only for plain-HTTP loopback development; keep `true` for HTTPS |
 
@@ -272,18 +268,23 @@ services or load their data.
 Run from the repository root:
 
 ```bash
-uv run --extra planning pytest tests -q
+uv sync --frozen --extra planning --extra dsh-sdk
+uv run python scripts/check_distribution.py .
+uv run python scripts/install_reference_knowledge.py --check
+uv run pytest -q tests/api/test_browser_workspace.py tests/test_local_installer_setup.py
 
 (
   cd web
-  npm run typecheck
+  npm ci
   npm run build
+  npm run smoke
+  npm run test:direct-workspace
 )
 ```
 
-The suite includes external-service and upstream-fixture integrations. Configure
-the relevant services for those checks and retain passed, failed and skipped
-counts in the test report.
+The browser checks use Chrome with synthetic data. The [installer workflow](.github/workflows/local-installer-checks.yml)
+lists the source and native launcher checks. Some research and deployment tests in `tests/`
+depend on external services or upstream fixtures distributed separately.
 
 Downloadable packages are created only after native launcher checks on Windows,
 macOS and Linux, plus real empty-stack tests on Linux amd64 and arm64. They cover

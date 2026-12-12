@@ -20,14 +20,12 @@ from typing import Any
 from .adapter import Odoo20Adapter
 from .contracts import ACTION_TYPES, CREATING_ACTIONS, canonical_review_action
 from .executor import ExecutionResult, Odoo20BusinessExecutor, PlanExecutionResult
+from .resolver import PURCHASE_LINE_REVIEW_LIMIT, read_purchase_order_lines
 from .verifier import Odoo20BusinessVerifier, VerificationResult
 
 
 class PlanPreparationError(ValueError):
     pass
-
-
-PURCHASE_LINE_REVIEW_LIMIT = 500
 
 
 def require_complete_review_snapshot(facts: dict[str, Any]) -> None:
@@ -108,26 +106,6 @@ class Odoo20BusinessService:
         self.verifier = Odoo20BusinessVerifier(adapter)
 
     # -- facts ---------------------------------------------------------------
-    def _purchase_order_lines(self, order_id: int) -> tuple[list[dict], dict[str, Any]]:
-        from .resolver import LINE_FIELDS
-
-        domain = [("order_id", "=", int(order_id))]
-        lines = self.adapter.search_read(
-            "purchase.order.line", domain, LINE_FIELDS,
-            limit=PURCHASE_LINE_REVIEW_LIMIT, order="id asc")
-        # The RPC adapter caps a single request at 500. Probe one extra row
-        # instead of asking for 501 and mistaking a capped page for a full list.
-        more = (self.adapter.search_read(
-            "purchase.order.line", domain, ["id"], limit=1,
-            offset=PURCHASE_LINE_REVIEW_LIMIT, order="id asc")
-            if len(lines) == PURCHASE_LINE_REVIEW_LIMIT else [])
-        truncated = bool(more) or len(lines) > PURCHASE_LINE_REVIEW_LIMIT
-        return lines[:PURCHASE_LINE_REVIEW_LIMIT], {
-            "complete": not truncated, "lines_complete": not truncated,
-            "truncated": truncated, "line_limit": PURCHASE_LINE_REVIEW_LIMIT,
-            "reason": "purchase_order_line_limit_exceeded" if truncated else "",
-        }
-
     def snapshot_purchase_order(self, order_id: int) -> dict[str, Any]:
         from .resolver import ORDER_FIELDS
 
@@ -135,7 +113,7 @@ class Odoo20BusinessService:
             "purchase.order", [("id", "=", int(order_id))], ORDER_FIELDS, limit=1)
         if not rows:
             raise PlanPreparationError("purchase_order_not_found")
-        lines, completeness = self._purchase_order_lines(order_id)
+        lines, completeness = read_purchase_order_lines(self.adapter, order_id)
         return {"order": rows[0], "lines": lines, "completeness": completeness,
                 "captured_at": datetime.now(UTC).isoformat()}
 
@@ -172,7 +150,7 @@ class Odoo20BusinessService:
             order, lines = facts["order"], facts["lines"]
             line_completeness = facts["completeness"]
         else:
-            lines, line_completeness = self._purchase_order_lines(order_id)
+            lines, line_completeness = read_purchase_order_lines(self.adapter, order_id)
         completeness = dict(snapshot.get("completeness") or {})
         completeness.update({"lines_complete": line_completeness["lines_complete"],
                              "line_limit": PURCHASE_LINE_REVIEW_LIMIT})
@@ -210,12 +188,25 @@ class Odoo20BusinessService:
             environment_generation=environment.generation,
             rule_version=rule_version, tenant_ref=tenant_ref, name=name,
             expires_in_hours=expires_in_hours)
+        return self._prepared_readback(plan_id, environment, tenant_ref)
+
+    def prepare_replacement(self, *, order_id: int, ticket_id: str, previous_plan_id: int,
+                            actions: list[dict], facts: dict, tenant_id: str, name: str,
+                            description: str) -> PreparedRecovery:
+        environment = self.adapter.environment_generation()
+        plan_id = self.adapter.prepare_replacement(
+            order_id, ticket_id, previous_plan_id, actions, facts, environment.generation,
+            tenant_id=tenant_id, name=name, description=description)
+        return self._prepared_readback(plan_id, environment, tenant_id)
+
+    def _prepared_readback(self, plan_id, environment, tenant_ref) -> PreparedRecovery:
         # The addon canonicalizes and orders actions before persisting them.
         # Return that exact readback, rather than mixing its digests with the
         # caller's original action order or mutable fact dictionaries.
         prepared = self.load_prepared(plan_id)
         values = {item.name: getattr(prepared, item.name) for item in fields(prepared)}
-        values["execution_identity"] = self.new_execution_identity(tenant_ref, plan_id)
+        if not prepared.execution_identity:
+            values["execution_identity"] = self.new_execution_identity(tenant_ref, plan_id)
         values["detail"] = {**prepared.detail, "environment": {
             "generation": environment.generation, "database": environment.database,
             "version": environment.version, "module_count": environment.module_count}}
@@ -332,7 +323,8 @@ class Odoo20BusinessService:
             plan_digest=str(row.get("plan_digest") or ""),
             action_digest=str(row.get("action_digest") or ""),
             expires_at=_expiry_iso(row.get("expires_at")),
-            detail={"action_digest": row.get("action_digest"),
+            detail={"execution_started": bool(row.get("execution_key")),
+                    "action_digest": row.get("action_digest"),
                     "action_count": row.get("action_count"),
                     "approval_expires_at": _expiry_iso(approval.get("expires_at"))})
 
@@ -342,7 +334,7 @@ class Odoo20BusinessService:
             ["id", "name", "state", "version", "plan_hash", "plan_digest",
              "action_digest", "action_count", "fact_snapshot_hash",
              "fact_snapshot_json", "environment_generation", "rule_version",
-             "payload_json", "exception_id", "expires_at", "tenant_ref"],
+             "payload_json", "exception_id", "expires_at", "tenant_ref", "execution_key"],
             limit=1)
         if not rows:
             raise PlanPreparationError("recovery_plan_not_found")
@@ -365,10 +357,7 @@ class Odoo20BusinessService:
 
     def revoke(self, prepared: PreparedCancellation, *, reason: str = "") -> dict[str, Any]:
         """Withdraw an approval that has not been executed."""
-        result = self.adapter.revoke_approval(prepared.plan_id, reason)
-        self.adapter.write("forgeflow.exception_event", [prepared.exception_id],
-                           {"state": "awaiting_approval"})
-        return result
+        return self.adapter.revoke_approval(prepared.plan_id, reason)
 
     # -- execute -------------------------------------------------------------
     def apply_plan(self, prepared: PreparedCancellation, *,
@@ -380,12 +369,7 @@ class Odoo20BusinessService:
         # collide with the cancelled approval's keys.
         identity_suffix = identity.rsplit(":", 1)[-1][:12]
         prefix = f"{prepared.plan_id}:{prepared.plan_hash[:12]}:{identity_suffix}"
-        self.adapter.write("forgeflow.exception_event", [prepared.exception_id],
-                           {"state": "executing"})
-        result = self.executor.apply_plan(prepared.plan_id, prefix, identity)
-        self.adapter.write("forgeflow.exception_event", [prepared.exception_id],
-                           {"state": "verifying" if result.succeeded else "needs_action"})
-        return result
+        return self.executor.apply_plan(prepared.plan_id, prefix, identity)
 
     def apply_cancel(self, prepared: PreparedCancellation, *,
                      idempotency_key: str) -> ExecutionResult:
@@ -411,7 +395,7 @@ class Odoo20BusinessService:
 
     # -- verify --------------------------------------------------------------
     def verify_plan(self, prepared: PreparedCancellation) -> VerificationResult:
-        return self.verifier.verify_plan(prepared.plan_id)
+        return self.verifier.verify_plan(prepared.plan_id).require_supply_goal(prepared.facts)
 
     def verify(self, prepared: PreparedCancellation, *,
                idempotency_key: str) -> VerificationResult:

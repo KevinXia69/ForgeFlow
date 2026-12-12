@@ -61,7 +61,9 @@ class ForgeFlowDecisionRecord(models.Model):
         if self.env["forgeflow.execution_operation"].search_count(
                 [("plan_id", "=", self.plan_id.id)]):
             raise AccessError("plan_already_executing")
-        self.plan_id.write({"state": "awaiting_approval"})
+        if self.plan_id.state != "stale":
+            self.plan_id.write({"state": "awaiting_approval"})
+            self.plan_id.exception_id.write({"state": "awaiting_approval"})
         self.write({
             "revoked_at": fields.Datetime.now(),
             "revoked_by_id": self.env.uid,

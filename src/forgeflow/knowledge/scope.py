@@ -18,7 +18,7 @@ def _store_from_env():
     control_url = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "")
     if not control_url:
         return None
-    from ..superagent.store import ControlStore
+    from ..control.store import ControlStore
 
     return ControlStore(control_url)
 
@@ -50,7 +50,7 @@ def server_scope(locale: str, source_paths: Sequence[str] | None = None,
         store = owned
     try:
         if principal_id and store is not None:
-            from ..superagent.bindings import role_for_principal, tenant_for_principal
+            from ..control.bindings import role_for_principal, tenant_for_principal
 
             tenant_id = tenant_for_principal(store, principal_id=principal_id) or ""
             if account_role is None:

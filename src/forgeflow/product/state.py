@@ -22,9 +22,11 @@ from forgeflow.planning.objectives import PRODUCT_OBJECTIVE_KINDS
 from forgeflow.recovery.failure import failure_projection
 from forgeflow.recovery.product_costs import project_cost_report
 from forgeflow.recovery.storage import digest
+from forgeflow.reward import rule_projection
 
 from .budget_checks import project_budget_check
 from .capacity import project_capacity
+from .case_bindings import valid_handoff_summary, validate_comparison_reference
 from .decision_metrics import project_decision_metrics
 from .impact import project_impact_chain
 from .readiness import project_order_readiness
@@ -625,8 +627,6 @@ def execution_result(execution: Any, state: str) -> dict[str, Any]:
         # Preserve raw evidence and the benchmark's existing applicability
         # definition. Contradictory rules can revoke a receipt's strict claim,
         # but a legacy receipt missing strict is never upgraded from its rules.
-        from forgeflow.runner import rule_projection
-
         projection = rule_projection(verifier)
         if projection is not None and projection["issue"] is not None:
             valid = False
@@ -825,9 +825,7 @@ class ProductCase:
         if not isinstance(case.order, dict) or not isinstance(case.disruption, dict):
             raise ValueError("invalid_scenario_data")
         if case.handoff is not None:
-            from .handoff import valid_summary
-
-            if (not valid_summary(case.handoff)
+            if (not valid_handoff_summary(case.handoff)
                     or case.order.get("product") != case.handoff.get("product_code")
                     or case.scenario != "A"):
                 raise ValueError("invalid_handoff")
@@ -840,9 +838,7 @@ class ProductCase:
         if case.execution is not None and not isinstance(case.execution, dict):
             raise ValueError("invalid_execution")
         if case.comparison is not None:
-            from .candidate_store import validate_reference
-
-            validate_reference(case, case.comparison)
+            validate_comparison_reference(case, case.comparison)
         if case.selection is not None and (
             not isinstance(case.selection, dict) or set(case.selection) != {"phase", "intent", "requested_at", "error"}
             or case.selection["phase"] not in {"pending", "completed", "failed"}

@@ -7,6 +7,7 @@ speak in plan ids and attention ids rather than engine commands.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 from psycopg.types.json import Jsonb
@@ -94,9 +95,16 @@ def list_plan_tasks(store: ControlStore, *, tenant_id: str, principal_id: str,
         "FROM control_odoo_plan_links l "
         "JOIN control_attentions a ON a.id=l.attention_id AND a.tenant_id=l.tenant_id "
         "JOIN control_tickets t ON t.id=l.ticket_id AND t.tenant_id=l.tenant_id "
-        "WHERE l.tenant_id=%s AND l.principal_id=%s "
+        "WHERE l.tenant_id=%s AND (l.principal_id=%s OR EXISTS ("
+        "SELECT 1 FROM control_inputs i JOIN control_triggers g "
+        "ON g.tenant_id=i.tenant_id AND g.id=i.trigger_id "
+        "WHERE i.tenant_id=l.tenant_id AND i.ticket_id=l.ticket_id "
+        "AND g.source_id='workbench.purchase_cancellation' AND i.body #>> '{facts,actor}'=%s)) "
+        "AND NOT EXISTS (SELECT 1 FROM control_odoo_plan_links newer "
+        "WHERE newer.tenant_id=l.tenant_id AND newer.ticket_id=l.ticket_id "
+        "AND newer.plan_id>l.plan_id) "
         "ORDER BY l.created_at DESC, l.plan_id DESC LIMIT %s",
-        (tenant_id, principal_id, max(1, min(int(limit), 100)))).fetchall()
+        (tenant_id, principal_id, principal_id, max(1, min(int(limit), 100)))).fetchall()
     values = [{"plan_id": int(row["plan_id"]), "ticket_id": str(row["ticket_id"]),
                "goal": str(row["goal"]),
                "attention": str(row["attention_state"]), "attention_id": str(row["attention_id"]),
@@ -259,39 +267,109 @@ def ticket_detail(store: ControlStore, *, tenant_id: str, ticket_id: str) -> dic
     }
 
 
-def link_plan_to_ticket(store: ControlStore, ctx: TenantContext, *, plan_id: int,
-                        ticket_id: str, question: str | None = None) -> str | None:
-    """Record an approved-plan link on an *existing* ticket and ask for approval.
-
-    Used when the plan belongs to work that is already running: the original
-    matter keeps its thread, its mandate and its history instead of spawning a
-    second task for the same business object.
-    """
-    engine = ControlEngine(store)
-    attention_id = engine.open_attention(
-        ctx, ticket_id=ticket_id, need_type="approval",
-        question=question or "Approve the prepared recovery plan.",
-        detail={"plan_id": int(plan_id)})
-    if attention_id is None:
-        raise LookupError("plan_ticket_not_active")
+def legacy_cancellation_ticket(store: ControlStore, adapter, *, tenant_id: str,
+                               company_id: int, order_id: int) -> str | None:
+    """Resolve pre-upgrade manual work using its original link and ERP snapshot."""
     with store.transaction() as cursor:
+        links = cursor.execute(
+            "SELECT l.plan_id, l.ticket_id FROM control_odoo_plan_links l "
+            "JOIN control_tickets t ON t.tenant_id=l.tenant_id AND t.id=l.ticket_id "
+            "JOIN control_threads h ON h.tenant_id=t.tenant_id AND h.id=t.thread_id "
+            "WHERE l.tenant_id=%s AND t.goal=%s "
+            "AND h.object_ref=concat('forgeflow.recovery_plan:', l.plan_id)",
+            (tenant_id, f"Review supplier cancellation for purchase order {order_id}")).fetchall()
+    if not links:
+        return None
+    tickets = {row["plan_id"]: str(row["ticket_id"]) for row in links}
+    candidates = adapter.search_read(
+        "forgeflow.recovery_plan",
+        [("id", "in", list(tickets)), ("company_id", "=", company_id),
+         ("tenant_ref", "=", f"{tenant_id}:company:{company_id}")],
+        ["id", "fact_snapshot_json"], limit=len(tickets))
+    matched = set()
+    for row in candidates:
+        facts = json.loads(row["fact_snapshot_json"])
+        if (facts.get("order", {}).get("id") == order_id and facts.get("replacement")
+                and facts.get("object_ref") in (None, f"purchase.order:{order_id}")):
+            matched.add(tickets[row["id"]])
+    if len(matched) > 1:
+        raise ValueError("legacy_cancellation_ambiguous")
+    return next(iter(matched), None)
+
+
+def link_plan_to_ticket(store: ControlStore, ctx: TenantContext, *, plan_id: int,
+                        ticket_id: str, question: str | None = None,
+                        event_payload: dict | None = None) -> str:
+    """Bind the plan and its approval attention in one transaction."""
+    engine = ControlEngine(store)
+    with store.transaction() as cursor:
+        engine._authorize(cursor, ctx)
         thread = cursor.execute(
-            "SELECT thread_id FROM control_tickets WHERE id=%s AND tenant_id=%s",
+            "SELECT thread_id, state, stop_reason, cancellation_key FROM control_tickets "
+            "WHERE id=%s AND tenant_id=%s FOR UPDATE",
             (ticket_id, ctx.tenant_id)).fetchone()
         if thread is None:
             raise LookupError("ticket_missing")
+        existing = cursor.execute(
+            "SELECT ticket_id, attention_id FROM control_odoo_plan_links "
+            "WHERE tenant_id=%s AND plan_id=%s", (ctx.tenant_id, plan_id)).fetchone()
+        if existing:
+            if str(existing["ticket_id"]) != ticket_id:
+                raise ValueError("plan_already_linked_to_another_ticket")
+            return str(existing["attention_id"])
+        if thread["cancellation_key"]:
+            _finish_purchase_investigation(cursor, engine, ctx.tenant_id, ticket_id, thread)
+        prior = cursor.execute(
+            "UPDATE control_attentions a SET state='dismissed', updated_at=now() "
+            "FROM control_odoo_plan_links l WHERE l.tenant_id=%s AND l.ticket_id=%s "
+            "AND a.tenant_id=l.tenant_id AND a.id=l.attention_id AND a.state='open' "
+            "RETURNING l.plan_id, a.id", (ctx.tenant_id, ticket_id)).fetchall()
+        for row in prior:
+            engine._append_event(cursor, ctx.tenant_id, ticket_id, "plan_review_superseded", {
+                "previous_plan_id": row["plan_id"], "plan_id": plan_id,
+                "attention_id": str(row["id"])})
+        attention_id = engine._open_attention(
+            cursor, ctx.tenant_id, ticket_id, APPROVAL_NEED,
+            question or "Approve the prepared recovery plan.", detail={"plan_id": plan_id})
+        if attention_id is None:
+            raise LookupError("plan_ticket_not_active")
         cursor.execute(
             "INSERT INTO control_odoo_plan_links(plan_id, tenant_id, ticket_id, "
-            "thread_id, attention_id, principal_id) VALUES (%s, %s, %s, %s, %s, %s) "
-            "ON CONFLICT (tenant_id, plan_id) DO UPDATE SET "
-            "ticket_id=EXCLUDED.ticket_id, attention_id=EXCLUDED.attention_id, "
-            "thread_id=EXCLUDED.thread_id",
-            (int(plan_id), ctx.tenant_id, ticket_id, thread["thread_id"],
+            "thread_id, attention_id, principal_id) VALUES (%s, %s, %s, %s, %s, %s)",
+            (plan_id, ctx.tenant_id, ticket_id, thread["thread_id"],
              attention_id, ctx.principal_id))
-        written = cursor.execute(
-            "SELECT count(*) AS count FROM control_odoo_plan_links "
-            "WHERE tenant_id=%s AND plan_id=%s AND ticket_id=%s",
-            (ctx.tenant_id, int(plan_id), ticket_id)).fetchone()["count"]
-        if int(written) != 1:
-            raise RuntimeError("plan_link_not_written")
+        if event_payload is not None:
+            engine._append_event(cursor, ctx.tenant_id, ticket_id, "plan_prepared",
+                                 {**event_payload, "plan_id": plan_id, "attention_id": attention_id})
     return attention_id
+
+
+def _finish_purchase_investigation(cursor, engine, tenant_id, ticket_id, ticket):
+    """A prepared replacement answers the preliminary investigation on this cancellation."""
+    scope = (tenant_id, ticket_id)
+    stopped = cursor.execute(
+        "UPDATE control_effects SET state='cancelled', updated_at=now() "
+        "WHERE tenant_id=%s AND ticket_id=%s AND state IN ('pending','running') "
+        "AND kind IN ('assess','launch_worker','deliver_input','route_decision') "
+        "RETURNING id, fencing_token", scope).fetchall()
+    if stopped:
+        tokens = [row["fencing_token"] for row in stopped if row["fencing_token"]]
+        cursor.execute(
+            "UPDATE control_assignments SET state='cancelled', ceased_at=now(), updated_at=now() "
+            "WHERE tenant_id=%s AND ticket_id=%s AND state IN ('leased','running') "
+            "AND fencing_token=ANY(%s)", (*scope, tokens))
+    resolved = cursor.execute(
+        "UPDATE control_attentions SET state='dismissed', updated_at=now() "
+        "WHERE tenant_id=%s AND ticket_id=%s AND state='open' AND detail ? 'assignment_id' "
+        "AND need_type IN ('fact','failure','clarification') RETURNING id", scope).fetchall()
+    if stopped or resolved:
+        engine._append_event(cursor, *scope, "purchase_investigation_superseded", {
+            "effect_ids": [str(row["id"]) for row in stopped],
+            "attention_ids": [str(row["id"]) for row in resolved]})
+    if (ticket["state"] in {"waiting_event", "waiting_input"}
+            or (ticket["state"] == "blocked" and ticket["stop_reason"] == "worker_failed")):
+        remaining = cursor.execute(
+            "SELECT 1 FROM control_attentions WHERE tenant_id=%s AND ticket_id=%s "
+            "AND state='open' AND blocking LIMIT 1", scope).fetchone()
+        if not remaining:
+            engine._transition(cursor, *scope, TicketState.QUEUED.value, reason="replacement_prepared")

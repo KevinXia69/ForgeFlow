@@ -29,6 +29,7 @@ from .contracts import (
     TicketState,
     normalize_ticket_state,
 )
+from .engine import ControlEngine
 from .heartbeat import beat
 from .store import ControlStore
 
@@ -92,11 +93,12 @@ class EffectWatchdog:
         report = SweepReport()
         with self.store.transaction() as cursor:
             query = (
-                "SELECT id, tenant_id, ticket_id, attempt, kind, side_effect_class, "
-                "total_deadline_at FROM control_effects "
-                "WHERE state='running' AND lease_expires_at < %s "
-                + ("AND tenant_id=%s " if tenant_id else "")
-                + "ORDER BY lease_expires_at FOR UPDATE SKIP LOCKED LIMIT 100")
+                "SELECT e.id, e.tenant_id, e.ticket_id, e.attempt, e.kind, e.side_effect_class, "
+                "e.fencing_token, e.total_deadline_at FROM control_effects e "
+                "JOIN control_tickets t ON t.id=e.ticket_id AND t.tenant_id=e.tenant_id "
+                "WHERE e.state='running' AND e.lease_expires_at < %s "
+                + ("AND e.tenant_id=%s " if tenant_id else "")
+                + "ORDER BY e.lease_expires_at FOR UPDATE OF t, e SKIP LOCKED LIMIT 100")
             params: list[Any] = [moment]
             if tenant_id:
                 params.append(tenant_id)
@@ -130,14 +132,17 @@ class EffectWatchdog:
 
     def _release(self, cursor, row, state: str, moment: datetime, *, reason: str) -> None:
         tenant_id, ticket_id = str(row["tenant_id"]), str(row["ticket_id"])
+        if row["kind"] == "launch_worker":
+            ControlEngine.retire_worker(cursor, tenant_id, ticket_id, row["fencing_token"], "expired")
         available = moment + timedelta(seconds=self.policy.backoff_seconds)
         cursor.execute(
             "UPDATE control_effects SET state=%s, lease_owner=NULL, lease_expires_at=NULL, "
-            "fencing_token=NULL, available_at=CASE WHEN %s='pending' THEN %s "
+            "fencing_token=CASE WHEN %s='failed' AND kind='launch_worker' THEN fencing_token END, "
+            "available_at=CASE WHEN %s='pending' THEN %s "
             "ELSE available_at END, "
             "reconcile_state=CASE WHEN %s='reconcile_required' THEN 'unknown' "
             "ELSE reconcile_state END, updated_at=now() WHERE id=%s",
-            (state, state, available, state, row["id"]))
+            (state, state, state, available, state, row["id"]))
         sequence = self._event(cursor, tenant_id, ticket_id, "lease_recovered", {
             "effect_id": str(row["id"]), "state": state, "attempt": int(row["attempt"]),
             "reason": reason, "side_effect_class": str(row["side_effect_class"])})
@@ -234,7 +239,7 @@ class EffectWatchdog:
         report = SweepReport()
         with self.store.transaction() as cursor:
             query = (
-                "SELECT id, tenant_id, state, spent_tokens, budget_tokens, progress_at, "
+                "SELECT id, tenant_id, state, spent_tokens, budget_tokens, progress_at, progress_kind, "
                 "deadline_at FROM control_tickets "
                 "WHERE state = ANY(%s) "
                 + ("AND tenant_id=%s " if tenant_id else "")
@@ -265,6 +270,16 @@ class EffectWatchdog:
                     continue
                 if row["progress_at"] is None or row["progress_at"] > stalled_before:
                     continue
+                if (state == TicketState.VERIFYING.value
+                        and row["progress_kind"] == "awaiting_replacement_evidence"
+                        and (not row["deadline_at"] or row["deadline_at"] > moment)):
+                    scheduled = cursor.execute(
+                        "SELECT 1 FROM control_effects WHERE tenant_id=%s AND ticket_id=%s "
+                        "AND kind='verify_execution' AND state IN ('pending', 'running') "
+                        "AND available_at >= %s LIMIT 1", (ticket_tenant, ticket_id, stalled_before)
+                    ).fetchone()
+                    if scheduled:
+                        continue
                 report.stalled += 1
                 self._open_attention(
                     cursor, ticket_tenant, ticket_id, AttentionNeed.BUDGET.value,

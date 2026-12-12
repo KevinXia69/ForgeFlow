@@ -12,6 +12,7 @@ from pathlib import Path
 
 from forgeflow.approval import Approval, consume, issue
 from forgeflow.planning.objectives import bound_objective
+from forgeflow.recovery.artifacts import ARTIFACTS, RecoveryError, checked_id, verify_sources
 from forgeflow.recovery.change_set import validate_projection
 from forgeflow.recovery.journal import Journal, _history, plan_digest
 from forgeflow.recovery.margin import MARGIN_BASIS
@@ -22,14 +23,10 @@ from forgeflow.recovery.storage import atomic_json, digest, read_json, scope_loc
 
 def _need(condition, reason):
     if not condition:
-        from forgeflow.recovery.service import RecoveryError
-
         raise RecoveryError(reason)
 
 
 def _review_locked(plan_id, *, store, bundle):
-    from forgeflow.recovery.service import ARTIFACTS, checked_id, verify_sources
-
     checked_id(plan_id)
     directory = Path(store) / plan_id
     _need(directory.is_dir() and not directory.is_symlink(), "missing_original_plan")
@@ -97,7 +94,6 @@ def review_legacy_plan(plan_id, *, store, bundle):
 def authorize_legacy_resume(plan_id, review_id, *, approver, store, bundle, now=None, ttl_seconds=900):
     """Operator approval of a concrete current review, never an old approval replay."""
     from forgeflow.recovery.product_versions import owner_scope
-    from forgeflow.recovery.service import checked_id
 
     checked_id(review_id)
     store = Path(store)

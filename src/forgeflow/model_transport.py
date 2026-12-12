@@ -15,7 +15,9 @@ from urllib.parse import quote
 
 import httpx
 
-APIS = frozenset({'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'})
+from .model_providers import SUPPORTED_APIS
+
+APIS = frozenset(SUPPORTED_APIS)
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 

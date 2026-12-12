@@ -22,10 +22,15 @@ if args[:2]==['context','inspect']:
 if args[:1]==['info']: print('linux'); sys.exit(0)
 if args[:1]==['compose']:
     cmd=args[5:]
-    if cmd[:2]==['-f','compose.source.yaml']: cmd=cmd[2:]
+    if cmd[:1]==['-f']: cmd=cmd[2:]
     if cmd[:1]==['ps']: print('api\\nsupervisor' if os.environ.get('FF_RUNNING') else ''); sys.exit(0)
     if 'doctor' in cmd: sys.exit(int(os.environ.get('FF_BUSY','0')))
-    if 'quiesce' in cmd: sys.exit(int(os.environ.get('FF_QUIESCE_FAIL','0')))
+    if cmd[:5] == ['exec','-T','supervisor','python','-c']:
+        import types
+        runtime = types.ModuleType('forgeflow.local_workbench.runtime')
+        runtime.main = lambda argv: int(os.environ.get('FF_QUIESCE_FAIL', '0')) if argv == ['quiesce'] else 0
+        sys.modules[runtime.__name__] = runtime
+        exec(cmd[-1], {'__name__': '__main__'})
     if cmd[:1]==['pull']: sys.exit(int(os.environ.get('FF_PULL_FAIL','0')))
     if 'forgeflow.local_workbench.setup' in cmd:
         if 'url' in cmd: print('http://127.0.0.1:17801/#synthetic-only-capability'); sys.exit(0)
@@ -40,7 +45,7 @@ sys.exit(2)
 def bundle(tmp_path):
     directory = tmp_path / 'directory with spaces and 中文'
     directory.mkdir()
-    for name in ('start.sh', 'stop.sh'):
+    for name in ('start.sh', 'stop.sh', 'drain.py'):
         shutil.copy2(ROOT / 'installer' / name, directory / name)
     (directory / 'compose.yaml').write_text('services: {}\n')
     (directory / 'compose.source.yaml').write_text('services: {}\n')
@@ -55,12 +60,37 @@ def bundle(tmp_path):
            'FF_COMMANDS': str(log)}
     for key in ('DOCKER_CONTEXT', 'DOCKER_HOST'):
         env.pop(key, None)
-    def run(script='start.sh', args=('--no-open',), **extra):
+    def run(script='start.sh', args=('--no-open',), *, checkout=False, packaged_source=False, **extra):
+        if packaged_source:
+            (directory / 'release.json').write_text(json.dumps({'app_image': None}, indent=2))
+        if checkout:
+            compose_dir = tmp_path / 'deploy/workbench'
+            compose_dir.mkdir(parents=True)
+            for filename in ('compose.yaml', 'compose.source.yaml'):
+                (directory / filename).rename(compose_dir / filename)
         process = subprocess.run(['bash', str(directory / script), *args], env={**env, **extra},
                                  capture_output=True, text=True, timeout=15)
         commands = [json.loads(line) for line in log.read_text().splitlines()]
         return process, commands
     return run
+
+
+def test_checkout_launch_builds_current_source_without_release_pull(bundle):
+    process, commands = bundle(checkout=True)
+    assert process.returncode == 0, process.stderr
+    compose = [cmd for cmd in commands if cmd[:2] == ['compose', '-p']]
+    assert all('../deploy/workbench/compose.yaml' in cmd for cmd in compose)
+    assert any(cmd[-3:] == ['build', 'setup', 'odoo-init'] for cmd in compose)
+    assert not any('pull' in cmd for cmd in compose)
+    assert 'http://127.0.0.1:17800/app/' in process.stdout
+    assert 'invite' not in process.stdout.lower()
+
+
+def test_source_bundle_with_no_published_image_builds_before_setup(bundle):
+    process, commands = bundle(packaged_source=True)
+    assert process.returncode == 0, process.stderr
+    assert any(cmd[-5:] == ['-f', 'compose.source.yaml', 'build', 'setup', 'odoo-init'] for cmd in commands)
+    assert not any('pull' in cmd for cmd in commands)
 
 
 def test_first_start_runs_setup_then_waits_and_preserves_data(bundle):
@@ -83,11 +113,10 @@ def test_existing_installation_does_not_ask_for_keys_again(bundle):
 def test_configure_checks_idle_and_recreates_only_application_services(bundle):
     process, commands = bundle(args=('--configure', '--no-open'), FF_RUNNING='1', FF_CONFIGURED='1')
     assert process.returncode == 0, process.stderr
-    idle = next(i for i, args in enumerate(commands) if '--require-idle' in args)
     api_stop = next(i for i, args in enumerate(commands) if args[-4:] == ['stop','-t','-1','api'])
-    quiesce = next(i for i, args in enumerate(commands) if args[-1:] == ['quiesce'])
+    quiesce = next(i for i, args in enumerate(commands) if args[-3:-1] == ['python','-c'])
     pause = next(i for i, args in enumerate(commands) if args[-4:] == ['-t','-1','supervisor','docmind'])
-    assert api_stop < quiesce < idle < pause
+    assert api_stop < quiesce < pause
     recreate = next(args for args in commands if '--force-recreate' in args and '--wait' in args)
     assert recreate[-3:] == ['api', 'supervisor', 'docmind']
 

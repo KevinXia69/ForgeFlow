@@ -1,8 +1,8 @@
 # Local installation
 
-[English README](../README.md) · [中文说明](../README.zh-CN.md)
+[README](../README.md)
 
-The v3.11.0 package starts the workbench, an independent synthetic Odoo 20 ERP,
+The local checkout starts the workbench, an independent synthetic Odoo 20 ERP,
 its PostgreSQL database, the PostgreSQL control database, Qdrant, source/task
 services and the document worker. It uses the public application source and
 your provider accounts. It does not connect to the hosted demonstration's
@@ -32,23 +32,17 @@ infer native Apple Silicon support from the presence of a macOS launcher.
 
 ## First run
 
-1. Download the package for your system from
-   [GitHub Releases](https://github.com/KevinXia69/ForgeFlow/releases), verify its
-   published checksum, and extract the entire archive into a normal writable folder.
-   Keep `compose.yaml`, the launchers and the bundled `source/` together.
-2. Start Docker. Run `Start-ForgeFlow.cmd` on Windows,
-   `Start-ForgeFlow.command` on macOS, or `bash start.sh` on Linux.
+1. Open this checkout on the machine running Docker. The public v3.11.0 ZIP files use the older invitation-based entry.
+2. Start Docker. Use `installer/Start-ForgeFlow.cmd` on Windows, `installer/Start-ForgeFlow.command` on macOS, or `bash installer/start.sh` on Linux. The first launch builds the current source.
 3. The launcher opens a private one-time setup link on `127.0.0.1:17801`.
    Choose a chat profile and supply its service keys below. Run the connection
    and tools test successfully before saving.
-4. Save the generated invitation code shown by the authorized setup page.
-   It grants access to this installation; there is no shared default code.
-5. Wait for initialization and health checks. Open
-   [http://127.0.0.1:17800/app/](http://127.0.0.1:17800/app/) and sign in.
+4. Wait for initialization and health checks. Open
+   [http://127.0.0.1:17800/app/](http://127.0.0.1:17800/app/) to enter the workbench directly when running this version.
 
 Setup links expire and cannot be reused after saving. Run the launcher again if
 the link expires. If automatic browser opening is unavailable, use
-`bash start.sh --no-open` or `Start-ForgeFlow.cmd -NoOpen`; treat the printed link
+`bash installer/start.sh --no-open` or `installer/Start-ForgeFlow.cmd -NoOpen`; treat the printed link
 as private. Do not paste it into an issue or screenshot.
 
 Saving requires a successful real chat-provider test: the selected model must
@@ -129,8 +123,10 @@ Use data you are authorized to send to those services.
 
 The setup and application bind to loopback. Do not expose these development
 ports publicly by changing them to `0.0.0.0` without a separate deployment and
-authorization review. Sign-out revokes the local browser session; normal Docker
-shutdown preserves application records and is not an account deletion.
+authorization review. Once setup finishes, the workbench opens directly
+without a login or invitation code. Browsers on this computer use the same
+installed operator. Protect access to the computer accordingly. Normal Docker
+shutdown preserves application records.
 
 ## What is included
 
@@ -152,6 +148,9 @@ never be imported as a live pending approval. The release does not include
 production business records, benchmark answer keys or current hosted task queues.
 
 ## Stop, resume and upgrade
+
+Use the following launcher names inside the checkout's `installer/` directory
+or at the top level of an extracted release.
 
 | Action | Windows | macOS / Linux |
 | --- | --- | --- |
@@ -177,8 +176,10 @@ For an upgrade:
 2. Stop the existing installation with its own stop launcher and confirm success.
 3. Back up the named volumes while the stack is stopped, including configuration
    and both databases. Keep the complete set together and private.
-4. Extract the new package and use its launcher with the same local Docker
-   context and project. Inspect readiness and retained state before business work.
+4. Start this checkout with the same local Docker context and project. Its
+   bootstrap applies [migration 027](../migrations/control/027_worker_binding.sql).
+   Preserve the operator identity and session secret. Verify readiness and
+   retained cases before business work. Keep the previous workers stopped.
 
 There is no automatic database downgrade or rollback. Returning to an older
 image after a schema change is not a restore. Do not run `docker compose down -v`,
@@ -201,10 +202,7 @@ docker compose -p forgeflow-local \
   -f deploy/workbench/compose.source.yaml build setup odoo-init
 ```
 
-Image construction is separate from first-run configuration, initialization and
-acceptance. Use the release bundle's launchers for the complete setup flow.
-Application source, migrations, Odoo add-on, runtime scripts, DSH lock, conversion
-template and reference pack are included; the old filtered export is not used.
+The checkout launchers perform the build, open first-run setup and start the stack. Double-click `installer/Start-ForgeFlow.command` on macOS, open `installer/Start-ForgeFlow.cmd` on Windows, or run `bash installer/start.sh` on Linux. The local URL is `http://127.0.0.1:17800/app/`. The published v3.11.0 archives predate direct workbench entry.
 
 For Python/frontend development, see `pyproject.toml`, `uv.lock` and
 `web/package-lock.json`. The release frontend is built inside Docker and copied
@@ -251,7 +249,7 @@ their own bounded scope.
 Source checks, HTTP wizard tests and synthetic browser tests are separate from
 a complete installation using real provider services. The release acceptance
 record must identify the OS/architecture, source/image versions, providers,
-feature results, failed/skipped checks, restart preservation and logout behavior.
+feature results, failed/skipped checks, restart preservation and direct workspace entry.
 README screenshots show the current public interface and are labeled accordingly;
 the local installer uses the same interface. Screenshots do not replace the
 separate local-stack installation and persistence checks.

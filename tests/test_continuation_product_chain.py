@@ -5,7 +5,7 @@ from test_product_handoff import real_bundle as real_bundle
 from test_product_handoff import wired as wired
 
 from forgeflow.investigation.continuation import ContinuationCoordinator
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.recovery.storage import read_json
 
 

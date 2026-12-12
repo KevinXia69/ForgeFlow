@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -24,7 +25,11 @@ from forgeflow.superagent import (
     request_execution,
 )
 from forgeflow.superagent.dispatcher import EffectContext
-from forgeflow.superagent.plan_effects import _linked_plan
+from forgeflow.superagent.plan_effects import (
+    ReplacementPreparationError,
+    _linked_plan,
+    prepare_ticket_replacement,
+)
 
 DATABASE_URL = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "")
 pytestmark = pytest.mark.skipif(not DATABASE_URL,
@@ -82,16 +87,23 @@ class _Business:
                 "affected_targets": [f"purchase.order:{order_id}"],
                 "completeness": {"complete": True}}
 
-    def prepare_recovery(self, exception_id, actions, facts, *, tenant_ref="",
-                         name="", expires_in_hours=72) -> PreparedRecovery:
+    def prepare_replacement(self, *, order_id, ticket_id, previous_plan_id, actions,
+                            facts, tenant_id, name, description):
+        assert ticket_id and facts["order"]["id"] == order_id
+        if previous_plan_id:
+            assert previous_plan_id == self.prepared.plan_id
+            if facts["replacement_inputs"] == self.prepared.facts["replacement_inputs"]:
+                return self.prepared
+        exception_id = self.adapter.create("forgeflow.exception_event", {}) if not previous_plan_id else 55
         self.prepared = PreparedRecovery(
-            exception_id=int(exception_id), plan_id=77, plan_hash="a" * 64,
+            exception_id=int(exception_id), plan_id=previous_plan_id + 1 if previous_plan_id else 77,
+            plan_hash="a" * 64,
             snapshot_hash="b" * 64, facts=facts, execution_identity="",
             actions=tuple(actions))
         return self.prepared
 
     def load_prepared(self, plan_id: int) -> PreparedRecovery:
-        assert int(plan_id) == 77
+        assert int(plan_id) == self.prepared.plan_id
         return self.prepared
 
     def approve(self, prepared, *, approver_uid: int, comment: str,
@@ -155,7 +167,7 @@ def test_prepare_links_one_plan_and_asks_for_approval(monkeypatch) -> None:
     tenant, store, engine, ctx, ticket_id = _seed()
     business = _Business()
     monkeypatch.setattr("forgeflow.superagent.plan_effects.collect_replacement_cases",
-                        lambda adapter, *, order_id: (_case(),))
+                        lambda adapter, *, order_id, snapshot: (_case(),))
     effects = PlanEffects(business)
     context = _context(engine, ctx, ticket_id,
                        {"object_ref": "purchase.order:9"})
@@ -181,11 +193,51 @@ def test_prepare_links_one_plan_and_asks_for_approval(monkeypatch) -> None:
         _cleanup(store, tenant)
 
 
+def test_revision_keeps_manual_goal_and_supersedes_the_old_review(monkeypatch) -> None:
+    tenant, store, engine, ctx, ticket_id = _seed()
+    business = _Business()
+    cases = [_case()]
+    monkeypatch.setattr("forgeflow.superagent.plan_effects.collect_replacement_cases",
+                        lambda adapter, **kwargs: tuple(cases))
+    effects = PlanEffects(business)
+    context = _context(engine, ctx, ticket_id, {"object_ref": "purchase.order:9"})
+    try:
+        manual = prepare_ticket_replacement(store, ctx, business, ticket_id=ticket_id,
+                                            order_id=9, replacement_goal="receipt")
+        assert effects.prepare_plan(context)["reused"]
+        cases[0] = _case(quantity=8)
+        new = effects.prepare_plan(context)
+        assert new["plan_id"] != manual["prepared"].plan_id
+        assert business.prepared.facts["replacement_goal"] == "receipt"
+        events = engine.ticket_events(ctx, ticket_id)
+        assert sum(event["kind"] == "plan_prepared" for event in events) == 2
+        assert sum(event["kind"] == "plan_review_superseded" for event in events) == 1
+        stale = replace(manual["prepared"], plan_state="stale", execution_identity="old")
+        monkeypatch.setattr(business, "load_prepared", lambda plan_id: stale)
+        outcome = effects.apply_approved_plan(_context(
+            engine, ctx, ticket_id, {"plan_id": stale.plan_id, "execution_identity": "old"}))
+        assert outcome == {"status": "cancelled", "reason": "approval_superseded"}
+        assert business.applied == 0
+        assert engine.get_ticket(ctx, ticket_id)["state"] == "awaiting_approval"
+    finally:
+        _cleanup(store, tenant)
+
+
+def test_closed_unplanned_ticket_stops_before_erp_work() -> None:
+    tenant, store, engine, ctx, ticket_id = _seed()
+    try:
+        engine.cancel_ticket(ctx, ticket_id=ticket_id, reason="withdrawn")
+        with pytest.raises(ReplacementPreparationError, match="plan_ticket_not_active"):
+            prepare_ticket_replacement(store, ctx, None, ticket_id=ticket_id, order_id=9)
+    finally:
+        _cleanup(store, tenant)
+
+
 def test_apply_without_an_approval_is_refused(monkeypatch) -> None:
     tenant, store, engine, ctx, ticket_id = _seed()
     business = _Business()
     monkeypatch.setattr("forgeflow.superagent.plan_effects.collect_replacement_cases",
-                        lambda adapter, *, order_id: (_case(),))
+                        lambda adapter, *, order_id, snapshot: (_case(),))
     effects = PlanEffects(business)
     context = _context(engine, ctx, ticket_id, {"object_ref": "purchase.order:9"})
     try:
@@ -204,7 +256,7 @@ def test_revoked_effect_cannot_execute_a_later_approval(monkeypatch) -> None:
     tenant, store, engine, ctx, ticket_id = _seed()
     business = _Business()
     monkeypatch.setattr("forgeflow.superagent.plan_effects.collect_replacement_cases",
-                        lambda adapter, *, order_id: (_case(),))
+                        lambda adapter, *, order_id, snapshot: (_case(),))
     effects = PlanEffects(business)
     try:
         effects.prepare_plan(_context(engine, ctx, ticket_id, {"object_ref": "purchase.order:9"}))
@@ -222,7 +274,7 @@ def test_approval_then_apply_then_verify_completes_the_ticket(monkeypatch) -> No
     tenant, store, engine, ctx, ticket_id = _seed()
     business = _Business()
     monkeypatch.setattr("forgeflow.superagent.plan_effects.collect_replacement_cases",
-                        lambda adapter, *, order_id: (_case(),))
+                        lambda adapter, *, order_id, snapshot: (_case(),))
     effects = PlanEffects(business)
     prepare = _context(engine, ctx, ticket_id, {"object_ref": "purchase.order:9"})
     try:
@@ -272,7 +324,7 @@ def test_failed_verification_blocks_the_ticket(monkeypatch) -> None:
     business = _Business()
     business.verified = False
     monkeypatch.setattr("forgeflow.superagent.plan_effects.collect_replacement_cases",
-                        lambda adapter, *, order_id: (_case(),))
+                        lambda adapter, *, order_id, snapshot: (_case(),))
     effects = PlanEffects(business)
     try:
         effects.prepare_plan(_context(engine, ctx, ticket_id,
@@ -294,7 +346,7 @@ def test_a_shortfall_never_reaches_an_approval(monkeypatch) -> None:
     tenant, store, engine, ctx, ticket_id = _seed()
     business = _Business()
 
-    def no_supply(adapter, *, order_id):
+    def no_supply(adapter, *, order_id, snapshot):
         case = _case()
         return (ReplacementCase(
             order=case.order, line=case.line, product=case.product,
@@ -321,7 +373,7 @@ def test_multi_product_commitment_prepares_both_products(monkeypatch) -> None:
     business = _Business()
     monkeypatch.setattr(
         "forgeflow.superagent.plan_effects.collect_replacement_cases",
-        lambda adapter, *, order_id: (_case(7, "RM-A", 6), _case(8, "RM-B", 4)))
+        lambda adapter, *, order_id, snapshot: (_case(7, "RM-A", 6), _case(8, "RM-B", 4)))
     try:
         outcome = PlanEffects(business).prepare_plan(
             _context(engine, ctx, ticket_id, {"object_ref": "purchase.order:9"}))
@@ -362,5 +414,49 @@ def test_manufacturing_object_ref_uses_the_bom_planner(monkeypatch) -> None:
         assert outcome["plan_id"] == 88 and outcome["action_count"] == 1
         assert outcome["plan"]["produced"] == {"FG": 3}
         assert engine.get_ticket(ctx, ticket_id)["state"] == "awaiting_approval"
+    finally:
+        _cleanup(store, tenant)
+
+
+def test_outstanding_replacement_reuses_read_only_verification_then_allows_operator_recheck(monkeypatch):
+    from forgeflow.superagent.dispatcher import Dispatcher
+    from forgeflow.superagent.workers import Router
+
+    tenant, store, engine, ctx, ticket_id = _seed()
+    business = _Business()
+    monkeypatch.setattr(business, "load_prepared", lambda plan_id: business.prepared)
+    due = date.fromordinal(TODAY.toordinal() + 1)
+    goal = {"goal": "receipt", "gaps": ["0 of 10"], "next_due": due.isoformat()}
+    pending = VerificationResult("unknown", (VerificationCheck("business_status", "unknown"),),
+                                 {"business_detail": {"outstanding_goal": goal}})
+    monkeypatch.setattr(business, "verify_plan", lambda plan: pending)
+    try:
+        dispatcher = Dispatcher(store, Router())
+        PlanEffects(business).register(dispatcher)
+        engine.mark_execution(ctx, ticket_id=ticket_id, stage="executing")
+        engine.mark_execution(ctx, ticket_id=ticket_id, stage="verifying")
+        effect = engine.request_effect(ctx, ticket_id=ticket_id, kind="verify_execution", payload={"plan_id": 77})
+        first = dispatcher.tick("verifier", tenant_id=tenant, effect_id=effect)
+        assert first["status"] == "awaiting_evidence", first
+        assert engine.get_ticket(ctx, ticket_id)["state"] == "verifying"
+        assert dispatcher.tick("verifier", tenant_id=tenant, effect_id=effect) is None
+        from forgeflow.superagent.watchdog import EffectWatchdog
+
+        with store.transaction() as cursor:
+            cursor.execute("UPDATE control_tickets SET progress_at=now()-interval '1 hour' "
+                           "WHERE tenant_id=%s AND id=%s", (tenant, ticket_id))
+        assert EffectWatchdog(store).check_progress(tenant_id=tenant)["stalled"] == 0
+        with store.transaction() as cursor:
+            cursor.execute("UPDATE control_effects SET available_at=now() WHERE tenant_id=%s AND id=%s",
+                           (tenant, effect))
+        goal["next_due"] = date.fromordinal(TODAY.toordinal() - 1).isoformat()
+        assert dispatcher.tick("verifier", tenant_id=tenant, effect_id=effect)["status"] == "blocked"
+        assert engine.get_ticket(ctx, ticket_id)["stop_reason"] == "replacement_evidence_needed"
+        operator = TenantContext(tenant, "service", frozenset({Role.PLANNER}), 1)
+        assert engine.retry_ticket(operator, ticket_id=ticket_id) == 1
+        monkeypatch.setattr(business, "verify_plan", lambda plan: VerificationResult("verified"))
+        assert dispatcher.tick("verifier", tenant_id=tenant, effect_id=effect)["verification"] == "verified"
+        assert engine.get_ticket(ctx, ticket_id)["state"] == "completed"
+        assert business.applied == 0
     finally:
         _cleanup(store, tenant)

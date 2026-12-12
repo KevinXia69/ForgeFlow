@@ -13,7 +13,7 @@ from forgeflow.api.settings import create_settings
 from forgeflow.contract import contract_from_payload
 from forgeflow.investigation.cases import InvestigationCases
 from forgeflow.investigation.continuation import ContinuationCoordinator
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.investigation.intake import task_template
 from forgeflow.investigation.policy import PartialPolicy
 from forgeflow.investigation.service import InvestigationService

@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-export type WorkspaceIdentity = { scope_id: string; display_name: string; deployment: string };
+export type WorkspaceIdentity = { scope_id: string; display_name: string; deployment: string; guest?: boolean };
 export const WorkspaceContext = createContext<WorkspaceIdentity>({ scope_id: "", display_name: "", deployment: "local" });
 export const useWorkspace = () => useContext(WorkspaceContext);
 /** URL state supports browser history, direct links, and reload. */

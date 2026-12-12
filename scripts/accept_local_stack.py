@@ -55,6 +55,8 @@ def main() -> int:
     config = yaml.safe_load((ROOT / "deploy/workbench/compose.yaml").read_text())
     for name, service in config["services"].items():
         service.pop("ports", None)
+        service.pop("build", None)
+        service.pop("pull_policy", None)
         if name in ("setup", "api", "supervisor", "docmind", "bootstrap"):
             service["image"] = args.app_image
         if name in ("odoo", "odoo-init"):

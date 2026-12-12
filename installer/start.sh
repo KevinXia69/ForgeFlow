@@ -26,8 +26,18 @@ case "$endpoint" in unix://*|npipe://*) ;; *) printf '%s\n' 'Select a local Dock
 if ! docker info --format '{{.OSType}}' 2>/dev/null | grep -qx linux; then
   printf '%s\n' 'Start Docker and select Linux containers, then run this launcher again.' >&2; exit 1
 fi
+COMPOSE_BASE=compose.yaml
 COMPOSE_EXTRA=()
-compose() { "${COMPOSE[@]}" -p forgeflow-local -f compose.yaml ${COMPOSE_EXTRA[@]+"${COMPOSE_EXTRA[@]}"} "$@"; }
+source_build=false
+if [ ! -f "$COMPOSE_BASE" ] && [ -f ../deploy/workbench/compose.yaml ]; then
+  source_build=true
+  COMPOSE_BASE=../deploy/workbench/compose.yaml
+  COMPOSE_EXTRA=(-f ../deploy/workbench/compose.source.yaml)
+elif [ -d source ] && [ -f release.json ] && grep -Eq '^[[:space:]]*"app_image":[[:space:]]*null' release.json; then
+  source_build=true
+  COMPOSE_EXTRA=(-f compose.source.yaml)
+fi
+compose() { "${COMPOSE[@]}" -p forgeflow-local -f "$COMPOSE_BASE" ${COMPOSE_EXTRA[@]+"${COMPOSE_EXTRA[@]}"} "$@"; }
 open_url() {
   if "$no_open"; then printf '%s\n' "$1"; return; fi
   if command -v open >/dev/null 2>&1; then open "$1"
@@ -35,7 +45,19 @@ open_url() {
   else printf '%s\n' "$1"; fi
 }
 running="$(compose ps --status running --services)"
-if ! "$configure" && printf '%s\n' "$running" | grep -qx api; then
+current_images=true
+if "$source_build"; then
+  compose build setup odoo-init
+  for service in api odoo; do
+    image=forgeflow-workbench:source
+    if [ "$service" = odoo ]; then image=forgeflow-workbench-odoo:source; fi
+    container="$(compose ps -q "$service")"
+    if [ -z "$container" ] || [ "$(docker inspect --format '{{.Image}}' "$container")" != "$(docker image inspect --format '{{.Id}}' "$image")" ]; then
+      current_images=false
+    fi
+  done
+fi
+if ! "$configure" && "$current_images" && printf '%s\n' "$running" | grep -qx api; then
   compose exec -T api python -m forgeflow.local_workbench.runtime doctor
   printf '%s\n' 'ForgeFlow is already running. To install a new version, safely stop the old installation first.'
   open_url 'http://127.0.0.1:17800/app/'
@@ -48,18 +70,13 @@ quiesce() {
     compose stop -t -1 api
   fi
   if printf '%s\n' "$running" | grep -qx supervisor; then
-    compose exec -T supervisor python -m forgeflow.local_workbench.runtime quiesce
-    idle=false
-    for ((attempt=0; attempt<150; attempt++)); do
-      if compose exec -T supervisor python -m forgeflow.local_workbench.runtime doctor --require-idle; then idle=true; break; fi
-      sleep 2
-    done
-    if ! "$idle"; then printf '%s\n' 'Background work is still active. Admission remains paused; no worker was killed. Try stopping again when it completes.' >&2; exit 1; fi
+    # Only the drain helper may report success. Empty or truncated stdin must fail closed.
+    compose exec -T supervisor python -c 'import sys; exec(sys.stdin.read()); sys.exit(1)' < drain.py
   fi
   compose stop -t -1 supervisor docmind
 }
-if "$configure"; then quiesce; fi
-if ! compose pull setup odoo-init; then
+if "$configure" || { "$source_build" && ! "$current_images" && [ -n "$running" ]; }; then quiesce; fi
+if ! "$source_build" && ! compose pull setup odoo-init; then
   if [ ! -f compose.source.yaml ] || [ ! -d source ]; then
     printf '%s\n' 'Image download failed and this bundle has no source fallback. Download the complete release bundle.' >&2; exit 1
   fi
@@ -93,5 +110,5 @@ else
 fi
 compose exec -T supervisor python -m forgeflow.local_workbench.runtime resume-admission
 compose stop setup
-printf '%s\n' 'ForgeFlow is ready: http://127.0.0.1:17800/app/' 'Use the invite code shown by setup. Stop scripts preserve all local data.'
+printf '%s\n' 'ForgeFlow is ready: http://127.0.0.1:17800/app/' 'The browser opens the workbench directly. Stop scripts preserve all local data.'
 open_url 'http://127.0.0.1:17800/app/'

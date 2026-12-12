@@ -5,13 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "preview": "vite preview",
+    "test:direct-workspace": "node e2e/direct-workspace.mjs",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "smoke": "node e2e/smoke.mjs",
     "test:a11y": "node e2e/a11y.mjs",
-    "test:forms-tables": "FORGEFLOW_TEST_VARIANT=public node ../web/e2e/forms-and-tables.mjs",
-    "test:navigation-loading": "FORGEFLOW_TEST_VARIANT=public node ../web/e2e/navigation-loading.mjs",
-    "test:markdown-privacy": "FORGEFLOW_TEST_VARIANT=public node ../web/e2e/markdown-privacy.mjs"
+    "test:forms-tables": "node e2e/forms-and-tables.mjs",
+    "test:navigation-loading": "node e2e/navigation-loading.mjs",
+    "test:markdown-privacy": "node e2e/markdown-privacy.mjs"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-store": "^0.2.1-rc.2",

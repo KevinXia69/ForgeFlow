@@ -9,10 +9,10 @@ import re
 import subprocess
 import uuid
 
+from forgeflow.reward import rule_projection
+
 
 def project_original_reward(payload):
-    from forgeflow.runner import rule_projection
-
     score = payload.get("overall_score")
     if type(score) not in (int, float) or not math.isfinite(score):
         score = None

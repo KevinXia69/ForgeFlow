@@ -8,10 +8,10 @@ import signal
 import sys
 import threading
 
+from forgeflow.control.store import ControlStore
 from forgeflow.knowledge.docmind import DocMindConfig, DocumentMindClient
 from forgeflow.knowledge.docmind_intake import write_result
 from forgeflow.knowledge.docmind_jobs import ParseJobStore, ParseWorker
-from forgeflow.superagent import ControlStore
 
 
 def main() -> int:

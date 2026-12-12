@@ -25,7 +25,6 @@ ENV_KEYS = (
     "FORGEFLOW_DATA_ROOT",
     "FORGEFLOW_APPROVALS_ROOT",
     "FORGEFLOW_SESSION_SECRET",
-    "FORGEFLOW_INVITE_CODES",
     "FORGEFLOW_SECURE_COOKIE",
 )
 TOKEN_PATTERN = re.compile(
@@ -203,9 +202,7 @@ def test_env_example_has_required_keys_and_safe_placeholders():
     assert secret
     assert any(marker in secret.lower() for marker in ("replace", "change", "generate"))
     assert TOKEN_PATTERN.search(secret) is None
-    codes = [code.strip() for code in values["FORGEFLOW_INVITE_CODES"].split(",") if code.strip()]
-    assert len(codes) == 2
-    assert all(len(code) >= 16 for code in codes)
+    assert "FORGEFLOW_INVITE_CODES" not in values
 
 
 def test_readme_documents_mounts_rotation_and_runbook():

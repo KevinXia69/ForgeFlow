@@ -179,6 +179,10 @@ def collect_pages(source, kind, arguments, *, maximum=MAX_SCOPE_RECORDS):
     raise ValueError("scope_query_incomplete")
 
 
+def related(source, entity: str, identity: str) -> list[dict]:
+    return collect_pages(source, "relations", {"entity": entity, "id": identity})
+
+
 def _id(value: Any, *, nullable: bool = False) -> str | None:
     if nullable and (value is None or value is False):
         return None

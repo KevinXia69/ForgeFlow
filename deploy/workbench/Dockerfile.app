@@ -4,7 +4,7 @@ WORKDIR /build
 COPY web/package.json web/package-lock.json ./web/
 RUN cd web && npm ci --no-audit --no-fund
 COPY web ./web
-RUN cd web && npm run build
+RUN cd web && npm run build -- --outDir /build/workbench
 COPY deploy/vps/dsh/package.json deploy/vps/dsh/package-lock.json ./dsh/
 RUN cd dsh && npm ci --omit=dev --no-audit --no-fund
 
@@ -34,7 +34,7 @@ COPY contracts ./contracts
 COPY knowledge ./knowledge
 COPY docs/en ./docs/en
 COPY deploy/pandoc-reference.docx /app/pandoc-reference.docx
-COPY --from=node /build/web/dist ./src/forgeflow/api/static/app
+COPY --from=node /build/workbench ./src/forgeflow/api/static/app
 COPY --from=node /build/dsh /app/.runtime/dsh
 RUN pip install --no-cache-dir --no-deps . \
     && groupadd --gid 10001 forgeflow \

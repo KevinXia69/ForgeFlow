@@ -64,14 +64,23 @@ roles; the model prompt is not the permission boundary.
 ## State and acceptance
 
 Odoo business data and control state use PostgreSQL. Other application state
-includes account/session records, document originals, attachments, assistant
+includes workspace bindings, document originals, attachments, assistant
 state and turn journals. Browser chat uses session storage; temporary browser
 model keys stay in memory and are cleared on session retirement.
 
 The packaged local services persist their state in named Docker volumes.
-Stopping or replacing containers must preserve those volumes. No account,
-invitation, provider key, document or production database is shipped in the
-release. Initialization creates a new local workspace.
+Keep these volumes when stopping or replacing containers. The browser checks
+`GET /api/auth/me` and calls `POST /api/auth/guest` if it needs a new signed
+session. The public demo binds each browser workspace to the demonstration
+company. The local server accepts only loopback access to the installed
+operator. Legacy installations retain their existing case ownership through
+the upgrade, without asking users to re-enter their old invitation.
+
+[Migration 027](../../migrations/control/027_worker_binding.sql) stores the
+worker assignment's object and inputs in the control database. The worker
+checks its authority again when resuming. Reporting the result, acknowledging
+inputs and scheduling follow-up work happen in one transaction. Stop old
+workers before starting the upgraded service.
 
 A running API or a fluent answer does not prove a successful ERP change.
 Acceptance separately checks plan preparation, authorized approval, execution,

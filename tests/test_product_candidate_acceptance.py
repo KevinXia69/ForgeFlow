@@ -203,7 +203,7 @@ def capture_gate(monkeypatch, tmp_path):
     launcher = {"_instance": lambda: {}, "_revision_capability": lambda record: True,
         "_candidate_capability": lambda record: True, "_container_info": lambda: {},
         "_check_container": lambda info, record: {"id": "test-container"},
-        "CONTAINER": "test-container", "SANDBOX": tmp_path, "PORT": 1, "INVITE": "invented",
+        "CONTAINER": "test-container", "SANDBOX": tmp_path, "PORT": 1,
         "SCENARIO": "A", "TASK": "invented"}
     monkeypatch.setattr(module.runpy, "run_path", lambda *args, **kwargs: launcher)
     monkeypatch.setattr(module, "sources", lambda: {"invented.py": "digest"})
@@ -224,8 +224,10 @@ def capture_gate(monkeypatch, tmp_path):
         def __exit__(self, *args):
             pass
 
-        def post(self, *args, **kwargs):
-            return SimpleNamespace(status_code=201)
+        def post(self, path, *, headers):
+            assert path == "/api/auth/guest"
+            assert headers == {"Origin": "http://127.0.0.1:1"}
+            return SimpleNamespace(status_code=200)
 
         def get(self, path):
             return SimpleNamespace(raise_for_status=lambda: None,

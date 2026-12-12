@@ -5,6 +5,7 @@ import hashlib
 import re
 import uuid
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -347,7 +348,7 @@ def consume_index_task(store, tenant_id: str, *, amount: int = 1,
     governed by the same per-tenant/global daily quota as model and tool work.
     Zero (the default) keeps existing deployments unlimited.
     """
-    from ..superagent.quotas import QuotaLimits, QuotaStore
+    from ..control.quotas import QuotaLimits, QuotaStore
 
     guard = quotas if quotas is not None else QuotaStore(store, QuotaLimits.from_env())
     decision = guard.consume(tenant_id, "index_tasks", max(1, int(amount)))
@@ -513,19 +514,37 @@ def _catalog_source_chunks(store, tenant_id: str, source_path: str) -> list[Chun
     return _catalog_text_chunks(row)
 
 
+def mark_document_indexed(store, *, tenant_id: str, source_path: str, generation: str,
+                          document_id: str | None = None, version: int | None = None) -> None:
+    # A publication can finish after another upload or a withdrawal. Only
+    # the exact document revision represented by its vectors becomes ready.
+    query = (
+        "UPDATE knowledge_documents SET indexed_generation=%s, indexed_at=now(), "
+        "published_generation=%s WHERE tenant_id=%s AND source_path=%s "
+        "AND status='ready' AND withdrawn_at IS NULL")
+    params: list = [generation, generation, tenant_id, source_path]
+    if document_id is not None:
+        query += " AND id=%s"
+        params.append(document_id)
+    if version is not None:
+        query += " AND version=%s"
+        params.append(version)
+    with store.transaction() as cursor:
+        cursor.execute(query, tuple(params))
+
+
 def _mark_catalog_chunks_indexed(store, tenant_id: str, generation: str,
                                  chunks: list[Chunk], document_catalog=None) -> None:
-    from ..knowledge.documents_catalog import DocumentCatalog
-
     revisions = {(chunk.path[len("document://"):], chunk.document_id, chunk.document_version)
                  for chunk in chunks if chunk.path.startswith("document://")
                  and chunk.document_id and chunk.document_version is not None}
     if not revisions:
         return
-    documents = document_catalog if document_catalog is not None else DocumentCatalog(store)
+    mark = (document_catalog.mark_indexed if document_catalog is not None
+            else partial(mark_document_indexed, store))
     for source_path, document_id, version in sorted(revisions):
-        documents.mark_indexed(tenant_id=tenant_id, source_path=source_path,
-                               generation=generation, document_id=document_id, version=version)
+        mark(tenant_id=tenant_id, source_path=source_path, generation=generation,
+             document_id=document_id, version=version)
 
 
 def index_catalog_documents(config: SemanticConfig, store, tenant_id: str,

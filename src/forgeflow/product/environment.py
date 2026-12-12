@@ -19,8 +19,8 @@ from pathlib import Path
 import httpx
 
 from forgeflow import runtime_lifecycle as lifecycle
-from forgeflow.executor.main import read_key_text
 from forgeflow.investigation.sources import OdooSource
+from forgeflow.odoo_credentials import read_key_text
 from forgeflow.recovery.storage import atomic_json, digest, read_json
 
 from .executor import ProductExecutionError

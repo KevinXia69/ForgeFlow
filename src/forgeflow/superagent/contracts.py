@@ -12,6 +12,17 @@ from datetime import datetime
 from enum import StrEnum
 
 
+class WorkerError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class WorkerCancelled(WorkerError):
+    def __init__(self, code: str = "worker_cancelled") -> None:
+        super().__init__(code)
+
+
 class TicketState(StrEnum):
     """Where the *work* has got to.  Never a proxy for the business outcome."""
 

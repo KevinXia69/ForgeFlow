@@ -15,8 +15,8 @@ import json
 from typing import Any, Callable, Iterable, Protocol
 from uuid import uuid4
 
-from .identity import ToolScope
-from .workers import WorkerError
+from .contracts import WorkerError
+from .identity import ScopeMode, ToolScope
 
 #: Action name for each trusted investigation tool (mirrors PiCaseWorker.ACTIONS).
 INVESTIGATION_ACTIONS: dict[str, str] = {
@@ -271,6 +271,10 @@ class KnowledgeToolBox:
     def call(self, tool: str, arguments: dict[str, Any], *, scope: ToolScope) -> dict[str, Any]:
         if not scope.permits(tool):
             raise WorkerError(f"tool_not_permitted:{tool}")
+        # Pre-bound callbacks cannot verify a document's current ACL. Jobs
+        # carrying a mandate restriction must use ScopedKnowledgeToolBox.
+        if scope.knowledge_scopes is not None:
+            raise WorkerError("knowledge_unavailable")
         if tool == "knowledge_search":
             query = str(arguments.get("query", "")).strip()
             if not query:
@@ -318,12 +322,16 @@ class ScopedKnowledgeToolBox:
         from ..knowledge.semantic_answer import KnowledgeScope
 
         generation = KnowledgeCatalog(self._store).published(scope.tenant_id)
-        acl_scopes = resolve_acl_scopes(scope.tenant_id, self._role(scope),
-                                        store=self._store)
+        role = self._role(scope)
+        acl_scopes = resolve_acl_scopes(scope.tenant_id, role, store=self._store)
+        # Apply the same restriction before both semantic search and direct
+        # source reads, which do not go through the semantic search adapter.
+        if scope.knowledge_scopes is not None:
+            acl_scopes = acl_scopes & scope.knowledge_scopes
         if not generation or not acl_scopes:
             raise WorkerError("knowledge_unavailable")
         return KnowledgeScope(tenant_id=scope.tenant_id, generation=generation,
-                              role=self._role(scope), acl_scopes=acl_scopes,
+                              role=role, acl_scopes=acl_scopes,
                               principal_id=scope.principal_id)
 
     def call(self, tool: str, arguments: dict[str, Any], *,
@@ -352,12 +360,19 @@ class ScopedKnowledgeToolBox:
             document = next(
                 (row for row in document_catalog.list_documents(scope.tenant_id)
                  if row["source_path"] == source_path), None)
-            if document is None or document.get("acl_scope") not in (
-                    knowledge_scope.acl_scopes or frozenset()):
+            # The catalogue's ACL belongs to the current version. Historical
+            # blocks are retained for recovery and may have had a different ACL.
+            version = arguments.get("version")
+            if (document is None
+                    or document["acl_scope"] not in knowledge_scope.acl_scopes
+                    or document["withdrawn_at"] is not None or document["status"] != "ready"
+                    or document["parse_status"] == "failed"
+                    or (version is not None and str(version) != str(document["version"]))):
                 raise WorkerError("knowledge_document_forbidden")
+            # Pin even an implicit read to the version whose ACL we just checked.
             blocks = document_catalog.read_blocks(
                 tenant_id=scope.tenant_id, source_path=source_path,
-                version=arguments.get("version"))
+                version=document["version"])
             return {"record": blocks[0] if blocks else None,
                     "result": {"blocks": blocks}}
         raise WorkerError(f"tool_unavailable:{tool}")
@@ -400,6 +415,8 @@ class OdooReadToolBox:
             raise WorkerError(f"tool_unavailable:{tool}")
         if not scope.permits(tool):
             raise WorkerError("tool_not_permitted")
+        if scope.object_scope.scope_mode == ScopeMode.NONE:
+            raise WorkerError("tool_object_scope_denied")
         model = str(arguments.get("model", ""))
         ids = [int(item) for item in (arguments.get("ids") or [])][:50]
         reference = str(arguments.get("reference", "")).strip()
@@ -409,10 +426,13 @@ class OdooReadToolBox:
                 raise WorkerError("tool_resolver_unavailable")
             resolution = self._resolver.resolve(reference)
             if resolution.ambiguous:
+                candidates = [item.as_dict() for item in resolution.candidates
+                              if item.in_company_scope and scope.object_scope.contains(item.ref)]
+                if not candidates:
+                    raise WorkerError("tool_object_scope_denied")
                 return {"record": None, "result": {
                     "status": "ambiguous", "reference": reference,
-                    "candidates": [item.as_dict()
-                                   for item in resolution.candidates]}}
+                    "candidates": candidates}}
             if resolution.resolved is None:
                 return {"record": None, "result": {"status": "not_found",
                                                    "reference": reference}}

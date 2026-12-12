@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..superagent.store import ControlStore
+from ..control.store import ControlStore
 
 MICROS = 1_000_000
 ALLOWED_SUFFIXES = (".aliyuncs.com", ".aliyuncs.com.cn")

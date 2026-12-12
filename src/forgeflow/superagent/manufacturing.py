@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from ..integrations.odoo20.adapter import currency_name
 from ..integrations.odoo20.business import Odoo20BusinessService
-from ..integrations.odoo20.procurement import _currency_name
 from ..integrations.odoo20.supplier_prices import applicable_supplier_prices
 from ..planning.actions import ActionCompileError, compile_actions
 from ..planning.multi_bom import (
@@ -190,8 +190,7 @@ def _offer(adapter, product: dict, company_id: int, currency: str,
         row_company = (row.get("company_id") or [0])[0]
         if row_company and company_id and int(row_company) != int(company_id):
             continue
-        offer_currency = _currency_name(
-            adapter, {"currency_id": row.get("currency_id")}, company_id)
+        offer_currency = currency_name(adapter, row.get("currency_id"), company_id)
         if currency and offer_currency and offer_currency != currency:
             continue
         lead = int(row.get("delay") or 0)
@@ -468,7 +467,7 @@ def prepare_manufacturing_plan(business: Odoo20BusinessService, *, mo_id: int | 
                                                       entry["demand"]).items():
             requirements[code] = requirements.get(code, 0) + quantity
     company_id = int((mos[0].get("company_id") or [0])[0]) or 0
-    currency = _currency_name(adapter, {"currency_id": None}, company_id)
+    currency = currency_name(adapter, None, company_id)
     reserved_by_mo = (_reserved_components(adapter, mos, company_id)
                       if mode == "adjust" else {})
     component_needs: dict[str, list[tuple[dict, int]]] = {}

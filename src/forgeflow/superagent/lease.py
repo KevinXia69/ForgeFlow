@@ -42,6 +42,7 @@ class LeaseKeeper:
                     row = cursor.execute(
                         "UPDATE control_effects SET lease_expires_at=%s, updated_at=now() "
                         "WHERE id=%s AND tenant_id=%s AND fencing_token=%s AND state='running' "
+                        "AND (kind<>'launch_worker' OR lease_expires_at > clock_timestamp()) "
                         "RETURNING id",
                         (datetime.now(UTC) + timedelta(seconds=self.extension_seconds),
                          self.effect_id, self.tenant_id, self.fencing_token)).fetchone()

@@ -21,9 +21,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from forgeflow.approval import Approval
-from forgeflow.executor.handlers import APPROVAL_FIELDS
-from forgeflow.executor.protocol import ERROR_CODES
+from forgeflow.approval import APPROVAL_FIELDS, Approval
 from forgeflow.planning.objectives import (
     CAPACITY_PRODUCT_OBJECTIVES,
     LEGACY_CANDIDATE_PROFILE,
@@ -31,7 +29,7 @@ from forgeflow.planning.objectives import (
     profile_objectives,
 )
 from forgeflow.recovery import client
-from forgeflow.recovery.failure import failure_projection
+from forgeflow.recovery.failure import ERROR_CODES, failure_projection
 from forgeflow.recovery.margin import MARGIN_BASIS
 from forgeflow.recovery.product_constraints import (
     ConstraintError,
@@ -39,7 +37,9 @@ from forgeflow.recovery.product_constraints import (
     load_constraints,
 )
 from forgeflow.recovery.storage import StorageError, digest, read_json
+from forgeflow.reward import rule_projection
 
+from .case_bindings import local_plan_binding_matches
 from .executor import ProductExecutionError
 from .progress import HUB
 from .state import SCENARIOS, approval_payload, project_action_snapshot, unstarted_receipt_matches
@@ -271,30 +271,7 @@ class LocalProductExecutor:
             raise ProductExecutionError("local_artifact_unavailable")
         return value
 
-    @staticmethod
-    def can_execute_plan(case: dict[str, Any], plan: dict[str, Any] | None) -> bool:
-        if (plan or {}).get("margin_basis") != MARGIN_BASIS:
-            return False
-        binding = (plan or {}).get("executor_binding")
-        if not isinstance(binding, dict) or set(binding) != {"revision", "product"}:
-            return False
-        context = binding["product"]
-        return (
-            type(binding["revision"]) is int and 0 < binding["revision"] <= 10000
-            and isinstance(context, dict) and set(context) == {
-                "schema_version", "run_id", "owner_sha256", "version", "comparison_id", "inputs_sha256"}
-            and type(context["schema_version"]) is int and context["schema_version"] == 1
-            and context["run_id"] == f"local-{case.get('case_id')}"
-            and isinstance(case.get("_owner_sha256"), str)
-            and re.fullmatch(r"[a-f0-9]{64}", case["_owner_sha256"]) is not None
-            and context["owner_sha256"] == case["_owner_sha256"]
-            and type(context["version"]) is int
-            and context["version"] == (case.get("revision") or {}).get("version", 1)
-            and isinstance(context["comparison_id"], str)
-            and re.fullmatch(r"[a-f0-9]{32}", context["comparison_id"]) is not None
-            and isinstance(context["inputs_sha256"], str)
-            and re.fullmatch(r"[a-f0-9]{64}", context["inputs_sha256"]) is not None
-        )
+    can_execute_plan = staticmethod(local_plan_binding_matches)
 
     def _require_binding(self, case, plan):
         self._require_case_scenario(case)
@@ -401,7 +378,7 @@ class LocalProductExecutor:
             source = OdooSource(self.review_connection(), contract)
             if subject is None:
                 # Earlier explicit notices did not store a line ID.
-                from forgeflow.investigation.review_session import commitments
+                from forgeflow.investigation.commitments import commitments
 
                 rows = commitments(source, contract, binding["event"])
                 if len(rows) != 1 or rows[0]["binding"] is not None:
@@ -1002,9 +979,9 @@ class LocalProductExecutor:
             raise ProductExecutionError("plan_not_bound")
         self._check_review_cancellation(directory, plan_id, manifest, changes)
         try:
-            from forgeflow.recovery.service import _check_retention_binding
+            from forgeflow.recovery.artifacts import verify_retention_binding
 
-            _check_retention_binding(manifest.get("retention_profile"), plan_record)
+            verify_retention_binding(manifest.get("retention_profile"), plan_record)
             objective = bound_objective(manifest, plan_record)
             if constraints and "product_constraints_sha256" not in manifest:
                 raise ValueError
@@ -1136,8 +1113,6 @@ class LocalProductExecutor:
 
     def _read_verifier_reward(self) -> dict[str, Any]:
         """Read the original receipt; never infer strict success from score alone."""
-        from forgeflow.runner import rule_projection
-
         try:
             reward = subprocess.run(
                 ["docker", "exec", self.container, "cat", "/logs/verifier/reward.json"],

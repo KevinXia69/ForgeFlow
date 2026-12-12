@@ -25,6 +25,10 @@ from typing import Any
 
 from .recovery.storage import StorageError, atomic_json, read_json, sync_directory
 
+APPROVAL_FIELDS = (
+    "nonce", "run_id", "plan_id", "policy_sha256", "snapshot_sha256",
+    "approver", "issued_at_utc", "expires_at_utc",
+)
 SCHEMA_VERSION = 1
 PLAN_ID = re.compile(r"[a-f0-9]{64}")
 SHA256 = re.compile(r"[a-f0-9]{64}")

@@ -128,9 +128,10 @@ def build_planner_bundle(root: Path, destination: Path, *, recovery: bool = Fals
         if retention.is_symlink() or not retention.is_file():
             raise ValueError("Retention refinement source must be a regular file.")
         contents["forgeflow/planning/retention.py"] = retention.read_bytes()
-        for name in ("__init__", "change_set", "compiler", "readback", "scope_guard",
-                     "journal", "odoo", "storage", "service", "product_versions", "product_constraints", "product_costs",
-                     "product_candidates", "failure", "margin", "compatibility"):
+        from forgeflow.recovery.artifacts import CURRENT_LAYOUT, CURRENT_RECOVERY_MODULES
+
+        for name in (*CURRENT_RECOVERY_MODULES, "__init__", "product_versions", "product_constraints",
+                     "product_costs", "product_candidates", "failure"):
             path = root / "src/forgeflow/recovery" / (name + ".py")
             if path.is_symlink() or not path.is_file():
                 raise ValueError("Recovery source must be a regular file.")
@@ -140,11 +141,6 @@ def build_planner_bundle(root: Path, destination: Path, *, recovery: bool = Fals
             if path.is_symlink() or not path.is_file():
                 raise ValueError("Recovery support module must be a regular file.")
             contents[f"forgeflow/{name}.py"] = path.read_bytes()
-        for name in ("client", "index"):
-            path = root / "src/forgeflow/recovery" / (name + ".py")
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("Recovery client module must be a regular file.")
-            contents[f"forgeflow/recovery/{name}.py"] = path.read_bytes()
         for name in ("__init__", "bootstrap", "daemon", "handlers", "main", "peer", "protocol"):
             path = root / "src/forgeflow/executor" / (name + ".py")
             if path.is_symlink() or not path.is_file():
@@ -173,7 +169,8 @@ def build_planner_bundle(root: Path, destination: Path, *, recovery: bool = Fals
                          for name, data in sorted(contents.items())},
     }
     if recovery:
-        record.update(profile="cp-sat-recovery-v1", recovery_enabled=True, odoo_writes=True)
+        record.update(profile="cp-sat-recovery-v1", recovery_enabled=True, odoo_writes=True,
+                      recovery_source_layout=CURRENT_LAYOUT)
         from .objectives import PRODUCT_PROFILES
 
         record["product_candidate_profiles"] = list(PRODUCT_PROFILES)

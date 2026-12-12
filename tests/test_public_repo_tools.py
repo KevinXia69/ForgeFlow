@@ -84,6 +84,7 @@ def _source_tree(tmp_path: Path) -> Path:
     _write(source / "web" / "index.html", "<!doctype html><title>ForgeFlow</title>\n")
     _write(source / "web" / "src" / "app.ts", "export const value = 1;\n")
     _write(source / "web" / "src" / "private.ts", "export const privateOnly = 1;\n")
+    _write(source / "web/src/shared/View.tsx", "export const View = () => null;\n")
     _write(source / "web" / "e2e" / "smoke.mjs", "console.log('ok');\n")
     _write(source / "web" / "README.md", "private notes " + CJK + "\n")
     _write(source / "web-public" / "README.md", "# Public web\n\nEnglish only.\n")
@@ -203,6 +204,7 @@ def test_exporter_copies_public_subset_and_excludes_private_paths(tmp_path):
         "web/vite.config.ts",
         "web/.gitignore",
         "web/src/main.tsx",
+        "web/src/shared/View.tsx",
         "web/e2e/smoke.mjs",
     )
     for relative in expected:
@@ -238,11 +240,14 @@ def test_exporter_copies_public_subset_and_excludes_private_paths(tmp_path):
     assert checker.main([str(out)]) == 0
 
 
-def test_exporter_rejects_unsafe_web_public_source(tmp_path):
+@pytest.mark.parametrize(("location", "exported"), [
+    ("web-public/src", "web/src"), ("web/src/shared", "web/src/shared"),
+])
+def test_exporter_rejects_unsafe_web_public_source(tmp_path, location, exported):
     source = _source_tree(tmp_path)
-    _write(source / "web-public" / "src" / "leak.ts", "// " + CJK + "\n")
+    _write(source / location / "leak.ts", "// " + CJK + "\n")
 
-    with pytest.raises(exporter.ExportError, match="web/src/leak.ts"):
+    with pytest.raises(exporter.ExportError, match=f"{exported}/leak.ts"):
         exporter.export_public_repo(source, tmp_path / "out")
 
 

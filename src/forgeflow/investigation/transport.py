@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from forgeflow.executor.protocol import MAX_FRAME_BYTES
+from forgeflow.recovery.wire import MAX_FRAME_BYTES, encode_frame
 
 # Reserve room for state, issues, observation IDs and both wire encodings.
 # Final admission still measures the actual service response, not an estimate.
@@ -18,9 +18,7 @@ def cli_response(value):
 
 def response_sizes(value):
     envelope = {"schema_version": 1, "ok": True, "op": "investigation", "investigation": value}
-    wire = json.dumps(envelope, sort_keys=True, ensure_ascii=True,
-                      separators=(",", ":"), allow_nan=False) + "\n"
-    return {"executor_frame": len(wire.encode("utf-8")),
+    return {"executor_frame": len(encode_frame(envelope)),
             "python_stdout": len(cli_response(value).encode("utf-8"))}
 
 

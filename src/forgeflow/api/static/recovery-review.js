@@ -21,10 +21,8 @@ function options(select, items) {
   select.value = previous;
 }
 function clearReview(error) {
-  const wasVisible = !byId("review").hidden;
   current = undefined;
   byId("review").hidden = true;
-  byId("login").hidden = false;
   byId("turns").replaceChildren();
   byId("event").textContent = "";
   byId("question-form").reset();
@@ -33,9 +31,9 @@ function clearReview(error) {
   byId("line").replaceChildren();
   if (error.status === 403) {
     sessionStorage.removeItem(pendingKey);
-    byId("message").textContent = "当前身份无权访问此工作台，请使用登记身份重新登录。";
-  } else if (wasVisible) {
-    byId("message").textContent = "";
+    byId("message").textContent = "当前工作区无权访问这项评审。";
+  } else {
+    byId("message").textContent = "当前工作区不可用。";
   }
 }
 async function refresh() {
@@ -57,10 +55,9 @@ async function refresh() {
     byId("question-form").reset();
     byId("notice").value = byId("line").value = "";
     if (pending && pending.body.registration_sha256 !== next.registration_sha256) sessionStorage.removeItem(pendingKey);
-    byId("message").textContent = "当前登记或登录身份已变化。请核对当前事件后重新填写。";
+    byId("message").textContent = "当前登记或工作区已变化。请核对当前事件后重新填写。";
   }
   current = next;
-  byId("login").hidden = true;
   byId("review").hidden = false;
   byId("event").textContent = current.event.text;
   const turns = current.turns.filter(turn => turn.kind !== "fact");
@@ -142,11 +139,6 @@ async function submit(action, fields) {
 byId("question-form").onsubmit=e=>{e.preventDefault();submit("investigate",{text:byId("question").value});};
 byId("clarify-form").onsubmit=e=>{e.preventDefault();submit("clarify",{
   previous:current.turns.at(-1).operation_id,notice_id:byId("notice").value,purchase_line_id:Number(byId("line").value)});};
-byId("login-form").onsubmit=async e=>{e.preventDefault();try {
-  await request("/api/auth/session",{invite_code:byId("invite").value});
-  byId("invite").value="";
-  byId("message").textContent="";await refresh();
-} catch(err){byId("message").textContent=err.message;}};
 async function sync() {
   if(sending || polling)return;
   polling = true;

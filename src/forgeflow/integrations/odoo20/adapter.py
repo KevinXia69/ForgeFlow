@@ -354,6 +354,18 @@ class Odoo20Adapter:
                     "name": name, "expires_in_hours": int(expires_in_hours)},
             code="plan_prepare_rejected"))
 
+    def prepare_replacement(self, order_id: int, ticket_id: str, previous_plan_id: int,
+                            actions: list[dict], facts: dict, environment_generation: str,
+                            *, tenant_id: str, name: str, description: str) -> int:
+        args = [[], order_id, ticket_id, previous_plan_id, actions, facts, environment_generation]
+        kwargs = {"tenant_id": tenant_id, "name": name, "description": description}
+        for _ in range(2):
+            plan_id = self._plan_call("forgeflow_prepare_replacement", args, kwargs=kwargs,
+                                      code="plan_prepare_rejected")
+            if plan_id:
+                return int(plan_id)
+        raise Odoo20Error("plan_prepare_conflict")
+
     def revoke_approval(self, plan_id: int, reason: str = "") -> dict[str, Any]:
         """Withdraw the latest approved decision and return the plan to review."""
         decisions = self.search_read(
@@ -459,3 +471,33 @@ class Odoo20Adapter:
                 [[int(plan_id)], idempotency_key])
         except Exception:
             raise Odoo20Error("reconcile_failed") from None
+
+
+def relation_id(value: Any) -> int:
+    if isinstance(value, (list, tuple)):
+        return int(value[0]) if value else 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def currency_name(adapter, currency: Any, company_id: int) -> str:
+    """Read the explicit Odoo currency, falling back to the company currency."""
+    currency_id = relation_id(currency)
+    if currency_id:
+        rows = adapter.search_read("res.currency", [("id", "=", currency_id)],
+                                   ["id", "name"], limit=1)
+        if rows:
+            return str(rows[0]["name"])
+    if company_id:
+        rows = adapter.search_read("res.company", [("id", "=", company_id)],
+                                   ["id", "currency_id"], limit=1)
+        if rows:
+            nested = relation_id(rows[0].get("currency_id"))
+            if nested:
+                currencies = adapter.search_read(
+                    "res.currency", [("id", "=", nested)], ["id", "name"], limit=1)
+                if currencies:
+                    return str(currencies[0]["name"])
+    return "USD"

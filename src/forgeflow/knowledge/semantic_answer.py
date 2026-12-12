@@ -136,7 +136,7 @@ def semantic_answer(
     control_url = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "")
     owned_store = None
     if store is None and control_url:
-        from ..superagent.store import ControlStore
+        from ..control.store import ControlStore
 
         owned_store = ControlStore(control_url)
         store = owned_store

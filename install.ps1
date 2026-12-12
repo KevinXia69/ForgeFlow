@@ -1,5 +1,9 @@
 # ForgeFlow one-command installer for Windows.
 $ErrorActionPreference = 'Stop'
+if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'deploy/workbench/compose.yaml')) -and (Test-Path (Join-Path $PSScriptRoot 'installer/Start-ForgeFlow.ps1'))) {
+    & (Join-Path $PSScriptRoot 'installer/Start-ForgeFlow.ps1') @args
+    exit $LASTEXITCODE
+}
 $Version = if ($env:FORGEFLOW_VERSION) { $env:FORGEFLOW_VERSION } else { '3.11.0' }
 $Repo = 'KevinXia69/ForgeFlow'
 $Base = "https://github.com/$Repo/releases/download/v$Version"

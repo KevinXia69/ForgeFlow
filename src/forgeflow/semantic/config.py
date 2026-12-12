@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 VECTOR_SIZE = 4096
 DEFAULT_COLLECTION = "forgeflow_knowledge_v1"
+BAILIAN_V4_COLLECTION = "forgeflow_knowledge_bailian_v4_2048"
+COLLECTION_DIMENSIONS = {DEFAULT_COLLECTION: VECTOR_SIZE, BAILIAN_V4_COLLECTION: 2048}
 DEFAULT_TENANT_FIELD = "tenant_id"
 DEFAULT_KNOWLEDGE_TENANT = "forgeflow-project"
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -53,8 +55,16 @@ class SemanticConfig:
         object.__setattr__(self, "reranker_url", _url("RERANKER_API_URL", self.reranker_url))
         if not self.qdrant_api_key:
             raise SemanticConfigError("QDRANT_API_KEY is required")
-        if self.collection != DEFAULT_COLLECTION:
-            raise SemanticConfigError(f"QDRANT_COLLECTION must be {DEFAULT_COLLECTION}")
+        if self.collection not in COLLECTION_DIMENSIONS:
+            raise SemanticConfigError("QDRANT_COLLECTION is unsupported")
+        if self.collection == BAILIAN_V4_COLLECTION:
+            if self.embedding_model != "text-embedding-v4":
+                raise SemanticConfigError("The Bailian v4 collection requires text-embedding-v4")
+            for endpoint in (self.embedding_url, self.reranker_url):
+                host = urlsplit(endpoint).hostname or ""
+                if host not in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+                                "dashscope-us.aliyuncs.com"} and not host.endswith(".maas.aliyuncs.com"):
+                    raise SemanticConfigError("The Bailian collection requires Alibaba Cloud endpoints")
         if self.tenant_field != DEFAULT_TENANT_FIELD:
             raise SemanticConfigError(f"QDRANT_TENANT_FIELD must be {DEFAULT_TENANT_FIELD}")
         if _TENANT_IDENTIFIER.fullmatch(self.tenant_id) is None:
@@ -65,24 +75,29 @@ class SemanticConfig:
             raise SemanticConfigError("RERANKER_MODEL_ID is required")
         if not self.embedding_api_key or not self.reranker_api_key:
             raise SemanticConfigError("SEMANTIC_API_KEY or SILICONFLOW_API_KEY is required for embedding and reranking")
-        if self.vector_size != VECTOR_SIZE:
-            raise SemanticConfigError(f"embedding dimension must be {VECTOR_SIZE}")
+        dimension = COLLECTION_DIMENSIONS[self.collection]
+        if self.vector_size != dimension:
+            raise SemanticConfigError(f"embedding dimension must be {dimension}")
         if _IDENTIFIER.fullmatch(self.collection) is None:
             raise SemanticConfigError("QDRANT_COLLECTION is invalid")
 
     @classmethod
     def from_env(cls, source: Mapping[str, str] | None = None) -> "SemanticConfig":
         env = os.environ if source is None else source
+        collection = (env.get("QDRANT_COLLECTION") or DEFAULT_COLLECTION).strip()
         key = (
             env.get("SEMANTIC_API_KEY")
             or env.get("SILICONFLOW_API_KEY")
             or env.get("DASHSCOPE_API_KEY")
             or ""
         ).strip()
+        if collection == BAILIAN_V4_COLLECTION:
+            key = (env.get("DASHSCOPE_API_KEY") or "").strip()
         return cls(
             qdrant_url=(env.get("QDRANT_URL") or "").strip(),
             qdrant_api_key=(env.get("QDRANT_API_KEY") or "").strip(),
-            collection=(env.get("QDRANT_COLLECTION") or DEFAULT_COLLECTION).strip(),
+            collection=collection,
+            vector_size=COLLECTION_DIMENSIONS.get(collection, VECTOR_SIZE),
             tenant_field=(env.get("QDRANT_TENANT_FIELD") or DEFAULT_TENANT_FIELD).strip(),
             tenant_id=(env.get("FORGEFLOW_KNOWLEDGE_TENANT") or DEFAULT_KNOWLEDGE_TENANT).strip(),
             embedding_url=(env.get("EMBEDDING_API_URL") or "").strip(),

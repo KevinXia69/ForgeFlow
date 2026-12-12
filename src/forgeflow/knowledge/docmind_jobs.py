@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..superagent.store import ControlStore
+from ..control.store import ControlStore
 from .docmind import DocMindError, layouts_to_blocks
 from .docmind_costs import DocMindUsageStore
 from .images import DocumentImageStore

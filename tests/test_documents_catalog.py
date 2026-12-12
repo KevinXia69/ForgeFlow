@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from forgeflow.knowledge.documents_catalog import DocumentCatalog
-from forgeflow.semantic.index import catalog_chunks
+from forgeflow.semantic.index import catalog_chunks, mark_document_indexed
 from forgeflow.superagent import ControlStore
 
 DATABASE_URL = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "")
@@ -77,6 +77,9 @@ def test_acl_only_change_invalidates_index(tmp_path: Path) -> None:
         second = catalog.ingest_file(tenant_id=tenant, source_path="acl.docx",
                                      path=path, acl_scope="engineering")
         assert first.version == 1 and second.version == 2
+        # The embedding job for v1 can finish after the ACL has changed.
+        mark_document_indexed(store, tenant_id=tenant, source_path="acl.docx",
+                              generation="stale", document_id=first.id, version=first.version)
         row = store.connection.execute(
             "SELECT acl_scope, indexed_generation FROM knowledge_documents "
             "WHERE tenant_id=%s AND source_path='acl.docx'", (tenant,)).fetchone()

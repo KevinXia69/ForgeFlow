@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from forgeflow.local_workbench.providers import PROVIDER_PRESETS
+from forgeflow.model_providers import PROVIDER_PRESETS, normalize_connection
 
 FILENAME = "model-settings.json"
 MAX_BASE_URL_CHARS = 2048
@@ -82,7 +82,6 @@ def assistant_model(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """
     source = os.environ if env is None else env
     if source.get("FORGEFLOW_ASSISTANT_API_KEY_ENV") == "FORGEFLOW_CHAT_API_KEY":
-        from forgeflow.local_workbench.providers import normalize_connection
         preset = source.get("FORGEFLOW_ASSISTANT_PROFILE", "custom")
         inputs = json.loads(source.get("FORGEFLOW_MODEL_INPUT", '["text"]'))
         connection = normalize_connection({"preset": preset,

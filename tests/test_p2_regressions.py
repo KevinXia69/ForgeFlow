@@ -142,12 +142,12 @@ class _IncomingAdapter:
 def test_incoming_supply_excludes_received_units() -> None:
     adapter = _IncomingAdapter([
         {"id": 1, "order_id": [8, "P8"], "product_qty": 10.0, "qty_received": 6.0,
-         "price_unit": 5.0, "date_planned": "2026-11-10 09:00:00"},
+         "uom_id": [1, "Units"], "price_unit": 5.0, "date_planned": "2026-11-10 09:00:00"},
         {"id": 2, "order_id": [9, "P9"], "product_qty": 10.0, "qty_received": 10.0,
-         "price_unit": 5.0, "date_planned": "2026-11-10 09:00:00"},
+         "uom_id": [1, "Units"], "price_unit": 5.0, "date_planned": "2026-11-10 09:00:00"},
     ])
     commitments = _open_commitments(adapter, 1, 1, 99,
-                                    date(2026, 11, 8), 10)
+                                    date(2026, 11, 8), 10, unit_id=1)
     assert [item.quantity for item in commitments] == [4]
 
 

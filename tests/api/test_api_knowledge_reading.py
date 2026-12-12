@@ -7,7 +7,7 @@ import pytest
 @pytest.fixture
 def knowledge_catalog(monkeypatch):
     from forgeflow.knowledge import documents_catalog, semantic_answer
-    from forgeflow.superagent import bindings, store
+    from forgeflow.control import bindings, store
 
     state = SimpleNamespace(scopes=frozenset({"project"}), reads=[])
 

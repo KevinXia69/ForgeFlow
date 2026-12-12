@@ -68,7 +68,7 @@ def load_config(path: str | Path | None = None) -> dict:
             raise ValueError
         if not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
             raise ValueError
-        required = ("FORGEFLOW_SESSION_SECRET", "FORGEFLOW_INVITE_CODES",
+        required = ("FORGEFLOW_SESSION_SECRET",
                     "FORGEFLOW_CONTROL_DATABASE_URL", "FORGEFLOW_ODOO20_PASSWORD",
                     "QDRANT_API_KEY", "FORGEFLOW_LOCAL_ODOO_DB_PASSWORD")
         if any(not env.get(key) for key in required):
@@ -80,6 +80,18 @@ def load_config(path: str | Path | None = None) -> dict:
             raise ValueError
         if (operator["password"] != env["FORGEFLOW_ODOO20_PASSWORD"]
                 or operator["login"] != env.get("FORGEFLOW_ODOO20_LOGIN")):
+            raise ValueError
+        if "FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL" not in env:
+            # Keep the operator's existing ERP binding and case ownership on upgrade.
+            from forgeflow.api.auth import invite_principal_id
+            from forgeflow.api.settings import create_settings
+
+            settings = create_settings(env)
+            if len(settings.invite_codes) != 1:
+                raise ValueError
+            env["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"] = invite_principal_id(settings, settings.invite_codes[0])
+        principal = env["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"]
+        if len(principal) != 26 or any(ch not in "0123456789abcdef" for ch in principal):
             raise ValueError
         return value
     except ConfigError:
@@ -136,7 +148,7 @@ def _new_config(display_name: str) -> dict:
     env = {
         "FORGEFLOW_DEPLOYMENT": "local", "FORGEFLOW_SECURE_COOKIE": "false",
         "FORGEFLOW_SESSION_SECRET": secrets.token_hex(32),
-        "FORGEFLOW_INVITE_CODES": secrets.token_urlsafe(24),
+        "FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL": secrets.token_hex(13),
         "FORGEFLOW_ENVIRONMENT_GENERATION": installation.hex,
         "FORGEFLOW_TRUSTED_HOSTS": "127.0.0.1:17800,localhost:17800,api:8000",
         "FORGEFLOW_CONTROL_TENANT_ID": "forgeflow-local",

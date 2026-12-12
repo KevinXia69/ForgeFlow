@@ -2,6 +2,7 @@ import json
 
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
+from psycopg2.errors import UniqueViolation
 
 from . import recovery_logic
 from .authorization import controlled, permission
@@ -19,6 +20,11 @@ class ForgeFlowRecoveryPlan(models.Model):
     company_id = fields.Many2one("res.company", required=True,
                                  default=lambda self: self.env.company)
     version = fields.Integer(default=1, required=True)
+    preparation_ticket = fields.Char(copy=False)
+    replacement_fact_version = fields.Char(copy=False)
+    _ticket_version_uniq = models.Constraint(
+        "UNIQUE(company_id, tenant_ref, preparation_ticket, version)",
+        "A ticket can have only one recovery plan per version.")
     plan_hash = fields.Char(required=True, index=True)
     plan_digest = fields.Char(index=True)
     action_digest = fields.Char(index=True)
@@ -202,10 +208,142 @@ class ForgeFlowRecoveryPlan(models.Model):
                 "expires_at": str(self.expires_at)}
 
     # ----------------------------------------------------------- preparation
+    def _forgeflow_for_purchase(self, order_id):
+        snapshot = self._forgeflow_loads(self.fact_snapshot_json) or {}
+        return (bool(snapshot.get("replacement"))
+                and (snapshot.get("order") or {}).get("id") == int(order_id))
+
+    def _forgeflow_replacement_review_current(self, environment_generation):
+        now = fields.Datetime.now()
+        if (self.state in ("stale", "expired")
+                or self.environment_generation != environment_generation
+                or (self.expires_at and self.expires_at <= now)
+                or (self.rule_epoch and self.rule_epoch != self._forgeflow_current_rule_epoch())):
+            return False
+        if self.state == "approved":
+            decision = self.env["forgeflow.decision_record"].search([
+                ("plan_id", "=", self.id), ("decision", "=", "approved")],
+                order="decided_at desc, id desc", limit=1)
+            return bool(decision and not decision.revoked_at and decision.expires_at > now)
+        return True
+
+    @controlled("planner", "service")
+    def forgeflow_prepare_replacement(self, order_id, ticket_id, previous_plan_id,
+                                      actions, facts, environment_generation, *, tenant_id,
+                                      name, description):
+        """Commit the exception, revision and invalidation as one ERP transaction."""
+        company = self.env.company
+        tenant_ref = f"{tenant_id}:company:{company.id}"
+        order = self.env["purchase.order"].browse(int(order_id)).exists()
+        if not order or order.company_id != company:
+            raise AccessError("exception_company_mismatch")
+        order.check_access("read")
+        if ((facts.get("order") or {}).get("id") != order.id
+                or not facts.get("replacement_inputs") or not facts.get("replacement")):
+            raise UserError("plan_review_stale")
+        fact_version = recovery_logic.digest(facts["replacement_inputs"])
+        previous = self.browse()
+        if ticket_id:
+            previous = self.search([
+                ("company_id", "=", company.id), ("tenant_ref", "=", tenant_ref),
+                ("preparation_ticket", "=", ticket_id)], order="version desc", limit=1)
+            if not previous and previous_plan_id:
+                previous = self.browse(int(previous_plan_id)).exists()
+                if (not previous or previous.preparation_ticket
+                        or previous.tenant_ref != tenant_ref or previous.company_id != company):
+                    raise AccessError("plan_review_stale")
+            if previous:
+                previous.check_access("read")
+                previous._forgeflow_lock()
+                if not previous._forgeflow_for_purchase(order.id):
+                    raise AccessError("plan_review_stale")
+                if previous.execution_key or previous.state in (
+                        "executing", "verifying", "executed", "partially_executed", "execution_failed"):
+                    if not previous.preparation_ticket:
+                        previous.write({"preparation_ticket": ticket_id})
+                    return previous.id
+                same = previous.replacement_fact_version == fact_version
+                if not previous.preparation_ticket:
+                    # Old deployments stored the snapshot and actions, without
+                    # an input digest. Adopt identical reviews without reopening approval.
+                    saved = previous._forgeflow_loads(previous.fact_snapshot_json)
+                    same = (self._forgeflow_source_fields(saved) == self._forgeflow_source_fields(facts)
+                            and saved.get("replacement_goal") == facts.get("replacement_goal")
+                            and previous.action_digest == recovery_logic.action_digest(
+                                recovery_logic.execution_order(actions)))
+                    previous.write({"preparation_ticket": ticket_id,
+                                    "replacement_fact_version": fact_version if same else False})
+                if same and previous._forgeflow_replacement_review_current(environment_generation):
+                    self._forgeflow_check_purchase_source(order, facts)
+                    return previous.id
+        # An old prepare may finish after the originating order changed.
+        self._forgeflow_check_purchase_source(order, facts)
+        try:
+            with self.env.cr.savepoint():
+                if previous:
+                    previous.write({"state": "stale"})
+                    exception = previous.exception_id
+                else:
+                    exception = self.env["forgeflow.exception_event"].create({
+                        "name": f"Replace cancelled commitment {order.name}",
+                        "event_type": "supplier_disruption", "partner_id": order.partner_id.id,
+                        "occurred_at": fields.Datetime.now(), "description": description,
+                        "company_id": company.id})
+                return self._forgeflow_create_plan(
+                    exception.id, actions, facts, environment_generation, rule_version=1,
+                    tenant_ref=tenant_ref, name=name, expires_in_hours=72,
+                    ticket=ticket_id or False, fact_version=fact_version,
+                    version=previous.version + 1 if previous else 1)
+        except UniqueViolation as error:
+            if error.diag.constraint_name != "forgeflow_recovery_plan_ticket_version_uniq":
+                raise
+            # PostgreSQL's repeatable-read snapshot may predate the winner.
+            # Roll back our entire exception/plan pair, then look up the winner in a fresh RPC.
+            return False
+
+    @staticmethod
+    def _forgeflow_source_fields(snapshot):
+        def relation(value):
+            return value[0] if isinstance(value, (list, tuple)) else value or 0
+        def timestamp(value):
+            # XML-RPC exposes seconds, while native read() retains microseconds.
+            return fields.Datetime.to_string(fields.Datetime.to_datetime(value)) if value else ""
+        order = snapshot["order"]
+        lines = sorted((line["id"], relation(line.get("product_id")), relation(line.get("uom_id")),
+                        line.get("product_qty") or 0, line.get("qty_received") or 0,
+                        timestamp(line.get("date_planned")))
+                       for line in snapshot["lines"] if not line.get("display_type"))
+        return order.get("state"), timestamp(order.get("date_planned")), lines
+
+    def _forgeflow_check_purchase_source(self, order, snapshot):
+        current = {"order": order.read(["state", "date_planned"])[0],
+                   "lines": order.order_line.read(["display_type", "product_id", "uom_id",
+                                                  "product_qty", "qty_received", "date_planned"])}
+        if self._forgeflow_source_fields(current) != self._forgeflow_source_fields(snapshot):
+            raise UserError("plan_review_stale")
+
+    def _forgeflow_check_replacement(self):
+        if not self.preparation_ticket:
+            return
+        if self.state == "stale":
+            raise UserError("plan_review_stale")
+        if not self.execution_key:
+            snapshot = self._forgeflow_loads(self.fact_snapshot_json)
+            order = self.env["purchase.order"].browse(snapshot["order"]["id"])
+            self._forgeflow_check_purchase_source(order, snapshot)
+
     @controlled("planner", "service")
     def forgeflow_prepare(self, exception_id, actions, fact_snapshot,
                           environment_generation, *, rule_version=1, tenant_ref="",
                           name="Recovery plan", expires_in_hours=72):
+        return self._forgeflow_create_plan(
+            exception_id, actions, fact_snapshot, environment_generation,
+            rule_version=rule_version, tenant_ref=tenant_ref, name=name,
+            expires_in_hours=expires_in_hours)
+
+    def _forgeflow_create_plan(self, exception_id, actions, fact_snapshot, environment_generation,
+                               *, rule_version, tenant_ref, name, expires_in_hours,
+                               ticket=False, fact_version=False, version=1):
         """Create a plan whose digest binds the complete action set."""
         self.ensure_one() if self else None
         try:
@@ -233,6 +371,8 @@ class ForgeFlowRecoveryPlan(models.Model):
         plan = self.create({
             "name": name,
             "exception_id": exception_id,
+            "preparation_ticket": ticket, "replacement_fact_version": fact_version,
+            "version": version,
             "company_id": self.env.company.id,
             "plan_hash": plan_hash,
             "rule_epoch": epoch,
@@ -304,6 +444,7 @@ class ForgeFlowRecoveryPlan(models.Model):
         return decision.id
 
     def _forgeflow_check_review(self, version, plan_digest, action_digest):
+        self._forgeflow_check_replacement()
         facts = self._forgeflow_loads(self.fact_snapshot_json) or {}
         if not isinstance(facts, dict):
             raise UserError("plan_review_stale")
@@ -464,6 +605,7 @@ class ForgeFlowRecoveryPlan(models.Model):
                 }, ensure_ascii=False)})
         self.write({"state": "executed", "execution_error": False,
                     "executed_at": now})
+        self.exception_id.write({"state": "verifying"})
 
     def _forgeflow_executed_actions(self):
         """The action set with earlier-created references resolved, if known."""
@@ -492,6 +634,7 @@ class ForgeFlowRecoveryPlan(models.Model):
         """
         self.ensure_one()
         self._forgeflow_lock()
+        self._forgeflow_check_replacement()
         expired = self._forgeflow_check_expiry()
         if expired is not None:
             return clean_for_rpc(expired)
@@ -635,6 +778,7 @@ class ForgeFlowRecoveryPlan(models.Model):
         self._forgeflow_lock()
         if not idempotency_prefix:
             raise UserError("idempotency_prefix_required")
+        self._forgeflow_check_replacement()
         expired = self._forgeflow_check_expiry()
         if expired is not None:
             return clean_for_rpc(expired)
@@ -729,9 +873,9 @@ class ForgeFlowRecoveryPlan(models.Model):
     def _forgeflow_value(record, name):
         value = record[name]
         if isinstance(value, models.BaseModel):
-            return value.id
-        if isinstance(value, models.BaseModel.__mro__[0]):
-            return value.id
+            # Keep the historical empty/singleton RPC result. A multi-line
+            # recordset has no scalar id and must be returned as a collection.
+            return value.ids if len(value) > 1 else value.id
         return value
 
     def _forgeflow_preconditions(self, action, current):
@@ -820,7 +964,12 @@ class ForgeFlowRecoveryPlan(models.Model):
             if float(line.get("price_unit") or 0) < 0:
                 raise UserError("price_invalid")
             checked_products.append(product.id)
+        facts = self._forgeflow_loads(self.fact_snapshot_json) or {}
+        source_id = (facts.get("order") or {}).get("id")
+        origin = (f"purchase.order:{source_id}"
+                  if recovery_logic.replacement_goal(facts) and source_id else False)
         order = self.env["purchase.order"].create({
+            **({"origin": origin} if origin else {}),
             "partner_id": partner_id,
             "company_id": self.company_id.id,
             "date_planned": params.get("date_planned") or fields.Datetime.now(),
@@ -841,6 +990,8 @@ class ForgeFlowRecoveryPlan(models.Model):
                       "currency": currency.name,
                       "company_currency": company_currency.name if company_currency else "",
                       "products": checked_products}}
+        if origin:
+            result["replacement_line_ids"] = order.order_line.ids
         line = order.order_line[:1]
         if line:
             # A later action can name this line instead of guessing its id.
@@ -1049,6 +1200,7 @@ class ForgeFlowRecoveryPlan(models.Model):
         """Read every affected document back from the database, independently."""
         self.ensure_one()
         actions = self._forgeflow_executed_actions()
+        goal = recovery_logic.replacement_goal(self._forgeflow_loads(self.fact_snapshot_json) or {})
         result = {}
         for target in recovery_logic.readback_targets(actions):
             if target["kind"] == "created":
@@ -1058,14 +1210,29 @@ class ForgeFlowRecoveryPlan(models.Model):
                     ("state", "in", ("succeeded", "verified"))], limit=1)
                 if not operations:
                     continue
-                created_id = self._forgeflow_loads(operations.response_json or "{}").get("id")
+                creation = self._forgeflow_loads(operations.response_json or "{}") or {}
+                created_id = creation.get("id")
                 if not created_id:
                     continue
                 key = f"{target['model']}:new:{target['action_id']}"
                 record = self.env[target["model"]].browse(int(created_id)).exists()
+                if not record:
+                    continue
+                self._forgeflow_check_company(record)
                 result[key] = ({name: self._forgeflow_value(record, name)
                                 for name in target["fields"] if name in record._fields}
                                | {"id": record.id})
+                if goal and target["model"] == "purchase.order":
+                    # Bind each independent read to the lines created by this very
+                    # operation, not lines later edited into the order.
+                    ids = creation.get("replacement_line_ids") or [creation.get("line_id")]
+                    result[key].update({
+                        "origin": record.origin, "company_id": record.company_id.id,
+                        # Without a recorded confirmation date, this read proves
+                        # the current state only as of the observation day.
+                        "confirmed_on": str(getattr(record, "date_approve", False) or fields.Date.today()),
+                        "replacement_lines": [self._forgeflow_replacement_line(line, goal)
+                                              for line in record.order_line if line.id in ids]})
                 continue
             record = self.env[target["model"]].browse(int(target["id"])).exists()
             result[f"{target['model']}:{target['id']}"] = (
@@ -1073,6 +1240,26 @@ class ForgeFlowRecoveryPlan(models.Model):
                  for name in target["fields"] if name in record._fields}
                 | {"id": record.id} if record else {"id": None, "missing": True})
         return clean_for_rpc(result)
+
+    @staticmethod
+    def _forgeflow_replacement_line(line, goal):
+        unit = line["product_uom_id"] if "product_uom_id" in line._fields else line.uom_id
+        result = {"id": line.id, "product_id": line.product_id.id, "uom_id": unit.id,
+                  "product_qty": line.product_qty, "qty_received": line.qty_received,
+                  "date_planned": str(line.date_planned)}
+        if goal == "receipt" and "move_ids" in line._fields:
+            receipts = []
+            for move in line.move_ids:
+                if (move.state != "done" or move.location_id.usage != "supplier"
+                        or move.location_dest_id.usage not in ("internal", "transit")
+                        or move.product_id != line.product_id or move.company_id != line.company_id):
+                    continue
+                move_unit = move["product_uom_id"] if "product_uom_id" in move._fields else move.uom_id
+                quantity = (move.quantity if move_unit == unit
+                            else move_unit._compute_quantity(move.quantity, unit, round=False))
+                receipts.append({"quantity": quantity, "date": str(move.date)})
+            result["receipts"] = receipts
+        return result
 
     @controlled("executor", "service")
     def forgeflow_verify(self):
@@ -1087,22 +1274,42 @@ class ForgeFlowRecoveryPlan(models.Model):
         actions = self._forgeflow_executed_actions()
         readback = self.forgeflow_readback()
         checks = recovery_logic.business_acceptance(actions, readback)
+        facts = self._forgeflow_loads(self.fact_snapshot_json) or {}
+        goal_checks = recovery_logic.replacement_checks(facts, actions, readback)
+        # Automate later reads only for an independently verified execution whose
+        # remaining gap is the supply goal. Other unknowns require reconciliation.
+        outstanding = {}
+        if recovery_logic.acceptance_status(checks) == "verified":
+            gaps = [item for item in goal_checks if item["status"] != "pass"]
+            if gaps:
+                outstanding = {"goal": recovery_logic.replacement_goal(facts),
+                               "gaps": [item["detail"] for item in gaps],
+                               "next_due": min((item.get("due", "") for item in gaps))}
+        checks.extend(goal_checks)
         status = recovery_logic.acceptance_status(checks)
-        self.env["forgeflow.execution_receipt"].create({
-            "operation_id": (self.env["forgeflow.execution_operation"].search(
-                [("plan_id", "=", self.id)], limit=1).id or 0),
-            "state": status,
-            "readback_json": json.dumps({"checks": checks, "readback": readback},
-                                        ensure_ascii=False, default=str),
-            "verified": status == "verified",
-        })
+        operation = self.env["forgeflow.execution_operation"].search([
+            ("plan_id", "=", self.id), ("execution_key", "=", self.execution_key),
+            ("plan_version", "=", self.version)], order="id", limit=1)
+        evidence = json.dumps({"checks": checks, "readback": readback},
+                              ensure_ascii=False, default=str, sort_keys=True)
+        receipts = self.env["forgeflow.execution_receipt"]
+        latest = (receipts.search([("operation_id", "=", operation.id)], order="id desc", limit=1)
+                  if outstanding else None)
+        # A delayed check may observe the same pending order for days. Record
+        # evidence changes, without consuming the bounded receipt readback window.
+        if not latest or latest.state != status or latest.readback_json != evidence:
+            receipts.create({"operation_id": operation.id, "state": status,
+                             "readback_json": evidence, "verified": status == "verified"})
         if status == "verified":
             self.write({"state": "executed"})
             self.exception_id.write({"state": "resolved"})
+        elif status == "unknown" and recovery_logic.replacement_goal(facts):
+            self.exception_id.write({"state": "verifying"})
         elif status == "failed":
             self.write({"state": "execution_failed"})
             self.exception_id.write({"state": "needs_action"})
-        return clean_for_rpc({"plan_id": self.id, "status": status, "checks": checks})
+        return clean_for_rpc({"plan_id": self.id, "status": status, "checks": checks,
+                              **({"outstanding_goal": outstanding} if outstanding else {})})
 
     def _forgeflow_execution_evidence_complete(self):
         operations = self.env["forgeflow.execution_operation"].search([

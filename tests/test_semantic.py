@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -32,6 +34,30 @@ def _config(**changes) -> SemanticConfig:
 def test_dimension_must_be_the_collection_size() -> None:
     with pytest.raises(SemanticConfigError, match="4096"):
         _config(vector_size=2048)
+
+
+def test_bailian_collection_uses_its_model_key_and_dimension() -> None:
+    source = {
+        "QDRANT_URL": "https://qdrant.example", "QDRANT_API_KEY": "vector-key",
+        "QDRANT_COLLECTION": "forgeflow_knowledge_bailian_v4_2048",
+        "EMBEDDING_MODEL_ID": "text-embedding-v4", "RERANKER_MODEL_ID": "qwen3-rerank",
+        "EMBEDDING_API_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings",
+        "RERANKER_API_URL": "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+        "SEMANTIC_API_KEY": "synthetic-test-key", "DASHSCOPE_API_KEY": "bailian-key",
+    }
+    config = SemanticConfig.from_env(source)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer bailian-key"
+        assert json.loads(request.content)["dimensions"] == 2048
+        return httpx.Response(200, json={"data": [{"embedding": [0.0] * 2048}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert len(embed_texts(config, ["probe"], client=client)[0]) == config.vector_size == 2048
+    with pytest.raises(SemanticConfigError, match="requires text-embedding-v4"):
+        SemanticConfig.from_env({**source, "EMBEDDING_MODEL_ID": "another-model"})
+    with pytest.raises(SemanticConfigError, match="requires Alibaba Cloud"):
+        SemanticConfig.from_env({**source, "RERANKER_API_URL": "https://foreign.example/rerank"})
 
 
 def test_secrets_do_not_appear_in_repr() -> None:

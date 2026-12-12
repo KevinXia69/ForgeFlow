@@ -37,6 +37,18 @@ class VerificationResult:
     def verified(self) -> bool:
         return self.status == "verified"
 
+    def require_supply_goal(self, facts: dict) -> VerificationResult:
+        """Old addons/receipts can prove a replacement PO exists without proving supply."""
+        if not self.verified or not {"replacement_goal", "replacement", "replacements"}.intersection(facts):
+            return self
+        goal = facts.get("replacement_goal", "commitment")
+        if goal in {"commitment", "receipt"} and any(
+                c.status == "pass" and c.code.startswith(f"replacement_{goal}:")
+                for c in self.checks):
+            return self
+        missing = VerificationCheck("replacement_goal_evidence_missing", "unknown")
+        return VerificationResult("unknown", self.checks + (missing,), {**self.layers, "business": "unknown"})
+
 
 class _ReadbackIncomplete(ValueError):
     pass
@@ -242,6 +254,37 @@ class Odoo20BusinessVerifier:
         checks.append(VerificationCheck("plan_readback_stable", "pass" if stable else "unknown",
                                         None if stable else "plan changed during readback"))
         return checks, {"operations": operations, "receipts": receipts}
+
+    def previous_execution(self, prepared):
+        """Recover a verified sync receipt written before effects stored results."""
+        from .executor import PlanExecutionResult
+
+        checks, evidence = self.readback(prepared.plan_id)
+        operations = evidence.get("operations", [])
+        if (not checks or _combine(checks) != "verified" or not operations
+                or any(row["execution_identity"] != prepared.execution_identity for row in operations)
+                or {row["action_id"] for row in operations} != set(prepared.action_ids)):
+            return None
+        # The verifier attaches its aggregate business receipt to one operation
+        # in this execution. The newest such verdict supersedes earlier ones.
+        for row in sorted(evidence["receipts"], key=lambda r: int(r["id"]), reverse=True):
+            record = _loads(row.get("readback_json"))
+            if not isinstance(record, dict) or "checks" not in record or "readback" not in record:
+                continue
+            items = record["checks"]
+            if (row["state"] != "verified" or row["verified"] is not True
+                    or not isinstance(items, list) or not items
+                    or any(not isinstance(item, dict) or not item.get("code")
+                           or item.get("status") != "pass" for item in items)):
+                return None
+            business_checks = [VerificationCheck(item["code"], item["status"]) for item in items]
+            if not isinstance(record["readback"], dict):
+                return None
+            actions = tuple({"action_id": op["action_id"], "state": op["state"]}
+                            for op in operations)
+            return (PlanExecutionResult(prepared.plan_id, "executed", actions),
+                    VerificationResult("verified", tuple(checks + business_checks)).require_supply_goal(prepared.facts))
+        return None
 
     # -- business acceptance ------------------------------------------------
     def business_acceptance(self, plan_id: int) -> tuple[list[VerificationCheck], dict[str, Any]]:

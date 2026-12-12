@@ -52,8 +52,7 @@ def probe():
         return hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
 
     request, read, jar = local_session()
-    assert request("/api/auth/session", method="POST", body={
-        "invite_code": config["env"]["FORGEFLOW_INVITE_CODES"]})[0] == 201
+    assert request("/api/auth/guest", method="POST")[0] == 200
     saved_cookie = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
     assert saved_cookie
     checks = {}

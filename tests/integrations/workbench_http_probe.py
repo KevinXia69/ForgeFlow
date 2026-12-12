@@ -53,9 +53,6 @@ def probe():
     global STAGE
     if os.environ.get("FORGEFLOW_WORKBENCH_ISOLATED_TEST") != "1":
         raise RuntimeError("disposable_workbench_probe_required")
-    from forgeflow.local_workbench.config import load_config
-
-    config = load_config()
     base = "http://127.0.0.1:8000"
     request, read, jar = local_session()
 
@@ -72,12 +69,11 @@ def probe():
         assert status == 200 and content, "frontend_asset_missing"
     assert read("/api/health") == {"ok": True}
     assert read("/api/config")["deployment"] == "local"
-    STAGE = "login"
-    login = {"invite_code": config["env"]["FORGEFLOW_INVITE_CODES"]}
-    assert request("/api/auth/session", method="POST", body=login)[0] == 201
+    STAGE = "open_workspace"
+    assert request("/api/auth/guest", method="POST")[0] == 200
     saved_cookie = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
     assert saved_cookie
-    checks = {"unauthenticated_rejected": True, "home_and_assets": True, "login": True}
+    checks = {"unauthenticated_rejected": True, "home_and_assets": True, "direct_workspace": True}
     try:
         assert read("/api/auth/me").get("scope_id")
         binding = read("/api/odoo20/binding")

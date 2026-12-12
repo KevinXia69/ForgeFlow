@@ -72,17 +72,6 @@ function planPath() {
   return `/api/runs/${encodeURIComponent(state.runId)}/plans/${encodeURIComponent(state.planId)}`;
 }
 
-function showLoginError(message) {
-  const node = $("login-error");
-  node.textContent = message;
-  node.hidden = !message;
-}
-
-function showConsole() {
-  $("login-card").hidden = true;
-  $("app-panel").hidden = false;
-}
-
 function showView(name) {
   for (const view of ["assistant", "runs"]) {
     const node = document.getElementById(`view-${view}`);
@@ -319,34 +308,6 @@ async function loadApprovals() {
   }
 }
 
-$("login-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const input = $("invite-code");
-  const code = input.value;
-  if (!code) {
-    showLoginError("请输入邀请码。");
-    return;
-  }
-  $("login-button").disabled = true;
-  showLoginError("");
-  try {
-    await api("/api/auth/session", {
-      method: "POST",
-      body: JSON.stringify({ invite_code: code }),
-    });
-    await bindWorkspace();
-    input.value = "";
-    showConsole();
-    showView("assistant");
-    await loadRuns();
-  } catch (error) {
-    input.value = "";
-    showLoginError(`登录失败：${error.message}`);
-  } finally {
-    $("login-button").disabled = false;
-  }
-});
-
 async function createRun() {
   const scenario = $("scenario-select").value;
   const key = typeof crypto !== "undefined" && crypto.randomUUID
@@ -390,9 +351,11 @@ async function restoreSession() {
   try {
     await bindWorkspace();
   } catch (error) {
-    return;  // stay on the login card; 401 is the normal first visit
+    $("workspace-error").hidden = false;
+    return;
   }
-  showConsole();
+  $("workspace-error").hidden = true;
+  $("app-panel").hidden = false;
   showView(hashRun() ? "runs" : "assistant");
   await loadRuns();
 }
@@ -483,5 +446,6 @@ async function askKnowledge(event) {
 
 $("kb-form").addEventListener("submit", askKnowledge);
 
+$("workspace-retry").addEventListener("click", restoreSession);
 applyDeployment();
 restoreSession();

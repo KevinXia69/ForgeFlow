@@ -21,9 +21,9 @@ from forgeflow.investigation.report import render_report
 from forgeflow.investigation.sources import OdooSource
 from forgeflow.investigation.transport import PAGINATION_VERSION
 from forgeflow.planning.live import build_blueprint, collect_snapshot, validate_request
+from forgeflow.recovery.artifacts import ARTIFACTS, verify_sources
 from forgeflow.recovery.change_set import validate_projection
 from forgeflow.recovery.scope_guard import ScopeGuard
-from forgeflow.recovery.service import ARTIFACTS, verify_sources
 from forgeflow.recovery.storage import digest, read_json
 
 RUBRIC_VERSION = "investigation-business-v1.2"

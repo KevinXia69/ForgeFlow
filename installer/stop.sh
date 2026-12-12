@@ -9,17 +9,14 @@ case "$endpoint" in unix://*|npipe://*) ;; *) printf '%s\n' 'Refusing to stop co
 if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
 elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose)
 else printf '%s\n' 'Docker Compose v2 is required.' >&2; exit 1; fi
-compose() { "${COMPOSE[@]}" -p forgeflow-local -f compose.yaml "$@"; }
+COMPOSE_BASE=compose.yaml
+if [ ! -f "$COMPOSE_BASE" ] && [ -f ../deploy/workbench/compose.yaml ]; then COMPOSE_BASE=../deploy/workbench/compose.yaml; fi
+compose() { "${COMPOSE[@]}" -p forgeflow-local -f "$COMPOSE_BASE" "$@"; }
 running="$(compose ps --status running --services)"
 if printf '%s\n' "$running" | grep -qx api; then compose stop -t -1 api; fi
 if printf '%s\n' "$running" | grep -qx supervisor; then
-  compose exec -T supervisor python -m forgeflow.local_workbench.runtime quiesce
-  idle=false
-  for ((attempt=0; attempt<150; attempt++)); do
-    if compose exec -T supervisor python -m forgeflow.local_workbench.runtime doctor --require-idle; then idle=true; break; fi
-    sleep 2
-  done
-  if ! "$idle"; then printf '%s\n' 'Background work remains active. Admission is paused; workers were left running to finish. Retry later.' >&2; exit 1; fi
+  # Only the drain helper may report success. Empty or truncated stdin must fail closed.
+  compose exec -T supervisor python -c 'import sys; exec(sys.stdin.read()); sys.exit(1)' < drain.py
 fi
 compose stop -t -1
 printf '%s\n' 'ForgeFlow stopped. Configuration, databases, documents and local volumes are preserved.'

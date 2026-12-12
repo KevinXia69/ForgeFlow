@@ -70,7 +70,7 @@ def approval_plan(allowed=True, *, active=True, missing=False):
         action_digest="actions", environment_generation="env", execution_identity="identity",
         expires_at=datetime.now(UTC) + timedelta(hours=1), revoked_at=None)
     plan = SimpleNamespace(id=42, company_id=1, plan_hash="hash", version=1, environment_generation="env",
-                           action_digest="actions", ensure_one=lambda: None,
+                           action_digest="actions", ensure_one=lambda: None, _forgeflow_check_replacement=lambda: None,
                            invalidate_recordset=lambda: None)
     plan.env = ModelEnv({"forgeflow.decision_record": SimpleNamespace(search=lambda *a, **kw: decision)})
     plan._forgeflow_lock = lambda: method("recovery_plan.py", "_forgeflow_lock")(plan)
@@ -154,6 +154,7 @@ def test_review_binding_rechecks_actual_actions_and_snapshot():
     actions = [action]
     import json
     plan = SimpleNamespace(version=1, action_digest=logic.action_digest(actions),
+                           _forgeflow_check_replacement=lambda: None,
                            fact_snapshot_hash=logic.digest({"order": 1}),
                            fact_snapshot_json=json.dumps({"order": 1}),
                            _forgeflow_digest=lambda: "plan", _forgeflow_actions=lambda: actions,
@@ -286,6 +287,8 @@ def test_mismatched_approved_model_is_rejected_before_any_plan_or_business_write
     plan = SimpleNamespace(ensure_one=lambda: None, create=lambda *args: writes.append(args))
     action = {"action_id": "forged", "type": kind, "target_model": "res.users",
               "target_id": 7, "params": {}, "quantity": 1, "unit": "Units", "currency": "USD"}
+    plan._forgeflow_create_plan = lambda *a, **kw: method(
+        "recovery_plan.py", "_forgeflow_create_plan")(plan, *a, **kw)
     with pytest.raises(Denied, match="action_target_model_mismatch"):
         method("recovery_plan.py", "forgeflow_prepare")(plan, 1, [action], {}, "env")
     assert writes == []
@@ -372,9 +375,11 @@ def test_prepare_pins_company_instead_of_inheriting_a_forged_default_context():
                            _forgeflow_rule_scope=lambda *args: {})
     action = {"action_id": "cancel", "type": "cancel_purchase_order",
               "target_model": "purchase.order", "target_id": 7, "params": {}}
-    method("recovery_plan.py", "forgeflow_prepare", json=json,
-           fields=SimpleNamespace(Datetime=SimpleNamespace(now=lambda: datetime.now(UTC))))(
-               plan, 1, [action], {}, "env")
+    plan._forgeflow_create_plan = lambda *a, **kw: method(
+        "recovery_plan.py", "_forgeflow_create_plan", json=json,
+        fields=SimpleNamespace(Datetime=SimpleNamespace(now=lambda: datetime.now(UTC))))(
+            plan, *a, **kw)
+    method("recovery_plan.py", "forgeflow_prepare")(plan, 1, [action], {}, "env")
     assert created[0]["company_id"] == 1
 
 
@@ -395,9 +400,27 @@ def test_direct_native_verify_cannot_write_success_without_complete_execution_ev
 def test_native_approval_cannot_bypass_partial_snapshot_guard(completeness):
     import json
     plan = SimpleNamespace(fact_snapshot_json=json.dumps({"completeness": completeness}),
+                           _forgeflow_check_replacement=lambda: None,
                            _forgeflow_loads=json.loads)
     with pytest.raises(Denied, match="recovery_plan_snapshot_incomplete"):
         method("recovery_plan.py", "_forgeflow_check_review")(plan, 1, "plan", "actions")
+
+
+@pytest.mark.parametrize("ids,expected", [([], False), ([7], 7), ([7, 9], [7, 9])])
+def test_relational_readback_preserves_empty_and_singleton_rpc_values(ids, expected):
+    class RecordSet(list):
+        @property
+        def id(self):
+            assert len(self) <= 1
+            return self[0] if self else False
+
+        @property
+        def ids(self):
+            return list(self)
+
+    read_value = method("recovery_plan.py", "_forgeflow_value",
+                        models=SimpleNamespace(BaseModel=RecordSet))
+    assert read_value({"order_line": RecordSet(ids)}, "order_line") == expected
 
 
 @pytest.mark.parametrize("state", ["awaiting_approval", "approved", "executed"])
@@ -407,8 +430,8 @@ def test_independent_readback_never_changes_plan_state(state):
     record._fields |= {"id", "state"}
     action = {"action_id": "keep", "type": "preserve_supply", "target_model": "purchase.order",
               "target_id": 7, "params": {}}
-    plan = SimpleNamespace(state=state, ensure_one=lambda: None,
-                           _forgeflow_executed_actions=lambda: [action],
+    plan = SimpleNamespace(state=state, ensure_one=lambda: None, fact_snapshot_json="{}",
+                           _forgeflow_loads=json.loads, _forgeflow_executed_actions=lambda: [action],
                            _forgeflow_value=lambda row, field: getattr(row, field),
                            env={"purchase.order": SimpleNamespace(browse=lambda _: record)},
                            write=lambda values: writes.append(values))

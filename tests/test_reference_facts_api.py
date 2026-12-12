@@ -247,14 +247,28 @@ def test_unauthenticated_request_cannot_read_pack(facts):
     assert facts.calls == []
 
 
-def test_revocation_after_subscribe_before_final_cannot_leak_cached_facts(facts, monkeypatch):
+@pytest.mark.parametrize('defer_producer', [False, True], ids=['produced', 'deferred'])
+def test_revocation_after_subscribe_before_final_cannot_leak_cached_facts(
+        facts, monkeypatch, defer_producer):
     from forgeflow.api.stream_hub import StreamJob
     original = StreamJob.subscribe
+    start = StreamJob.start
+    if defer_producer:
+        # Force the producer's authorization check to run after the subscription race.
+        monkeypatch.setattr(StreamJob, 'start', lambda job: None)
+
+    def revoke():
+        change(facts, "UPDATE knowledge_documents SET review_state='rejected'")
 
     def revoke_then_subscribe(job, last=None):
-        if job.metadata.get('kind') == 'reference_facts':
-            change(facts, "UPDATE knowledge_documents SET review_state='rejected'")
-        yield from original(job, last)
+        if defer_producer:
+            revoke()
+            start(job)
+            yield from original(job, last)
+        else:
+            for frame in original(job, last):
+                revoke()
+                yield frame
 
     monkeypatch.setattr(StreamJob, 'subscribe', revoke_then_subscribe)
     result = facts.client.post('/api/assistant/stream', json=body())

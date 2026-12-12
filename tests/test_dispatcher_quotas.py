@@ -76,8 +76,7 @@ def test_a_blocked_quota_does_not_consume_inputs_or_start_an_assignment() -> Non
         called.append("ran")
         raise AssertionError("blocked launch must not consume inputs or start work")
 
-    dispatcher.engine.consume_inputs = must_not_run
-    dispatcher.engine.start_assignment = must_not_run
+    dispatcher.engine.begin_worker_attempt = must_not_run
     context = SimpleNamespace(
         payload={}, ticket={"goal": "investigate", "mandate_id": None},
         ctx=SimpleNamespace(principal_id="planner-a"),

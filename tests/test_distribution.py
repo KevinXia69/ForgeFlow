@@ -165,6 +165,9 @@ def test_required_runtime_file_cannot_be_silently_omitted(tmp_path):
     required = {x.path for x in findings if x.code == "missing-required-file"}
     assert "scripts/assistant_mcp.py" in required
     assert "migrations/control/024_trigger_admission_cardinality.sql" in required
+    assert "migrations/control/025_source_pending_events.sql" in required
+    assert "migrations/control/026_purchase_cancellation.sql" in required
+    assert "migrations/control/027_worker_binding.sql" in required
     assert "web/src/historicalDemo.json" in required
 
 
@@ -174,7 +177,11 @@ def test_frontend_imports_and_odoo_registry_data_cannot_be_silently_dropped(tmp_
     write(tmp_path, "odoo-addons/forgeflow_general/__manifest__.py", "{'data':['security/access.csv']}")
     assert {x.code for x in checker.check_web_and_addon(tmp_path)} == {
         "missing-web-dependency", "missing-addon-dependency", "missing-addon-data"}
-    write(tmp_path, "web/src/View.tsx", "export default 1;\n")
+    write(tmp_path, "web/src/View.tsx", 'export * from "@forgeflow/workbench-ui/View";\n')
+    assert any(row.path == "web/src/View.tsx" for row in checker.check_web_and_addon(tmp_path))
+    write(tmp_path, "web/src/shared/View.tsx", 'export { copy } from "@workbench/copy";\n')
+    assert any(row.path == "web/src/shared/View.tsx" for row in checker.check_web_and_addon(tmp_path))
+    write(tmp_path, "web/src/copy.ts", 'export const copy = "View";\n')
     write(tmp_path, "odoo-addons/forgeflow_general/models/__init__.py", "")
     write(tmp_path, "odoo-addons/forgeflow_general/security/access.csv", "id,name\n")
     assert not checker.check_web_and_addon(tmp_path)

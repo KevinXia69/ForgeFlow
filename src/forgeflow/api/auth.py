@@ -1,4 +1,4 @@
-"""Signed invite sessions with durable logout revocation."""
+"""Signed browser workspaces and compatibility sessions with durable revocation."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
-from .settings import Settings
+from .settings import Settings, _host_parts
 
 UID = re.compile(r"[0-9a-f]{26}")
 #: The account session cookie is separate from the legacy invite cookie.
@@ -150,7 +150,7 @@ def _matches(settings: Settings, invite_code: str) -> bool:
     return matched
 
 
-def _identity(settings: Settings, invite_code: str) -> str:
+def invite_principal_id(settings: Settings, invite_code: str) -> str:
     code_digest = hashlib.sha256(invite_code.encode()).hexdigest()
     message = f"uid:{code_digest}".encode("ascii")
     return hmac.new(
@@ -164,6 +164,39 @@ def _signature(settings: Settings, payload: str) -> bytes:
     ).digest()
 
 
+def _sign(settings: Settings, claims: dict[str, object]) -> str:
+    payload = _encode(json.dumps(claims, separators=(",", ":")).encode("ascii"))
+    return f"{payload}.{_encode(_signature(settings, payload))}"
+
+
+def _browser_scope(settings: Settings) -> str:
+    # A configuration change retires the old authority without publishing the
+    # server's demo template principal or internal tenant in browser cookies.
+    material = json.dumps([settings.deployment, settings.local_operator, settings.demo_tenant,
+                           settings.demo_operator, settings.environment_generation]).encode()
+    return hmac.new(settings.session_secret.encode(), material, hashlib.sha256).hexdigest()
+
+
+def new_workspace_cookie(settings: Settings, audience: str, uid: str) -> str:
+    return _sign(settings, {"v": 2, "uid": uid, "scope": _browser_scope(settings),
+                            "aud": audience, "exp": session_expiry(settings),
+                            "sid": secrets.token_hex(16)})
+
+
+def local_workspace_request(request: Request, *, opening: bool = False) -> bool:
+    """The installer publishes this API on loopback. Never accept a proxied operator."""
+    authority = request.headers.get("host", "")
+    host = _host_parts(authority)
+    if not host or host[0] not in {"localhost", "127.0.0.1", "::1"}:
+        return False
+    if any(key in request.headers for key in ("forwarded", "x-forwarded-for", "x-forwarded-host")):
+        return False
+    origin = request.headers.get("origin")
+    if opening or origin is not None:
+        return origin == f"{request.url.scheme}://{authority}"
+    return True
+
+
 def issue_cookie(
     settings: Settings, invite_code: str, *, now: Now = None, audience: str | None = None,
 ) -> str:
@@ -172,22 +205,18 @@ def issue_cookie(
         raise InvalidInviteCode("invite code is not valid")
     claims: dict[str, object] = {
         "v": 1,
-        "uid": _identity(settings, invite_code),
+        "uid": invite_principal_id(settings, invite_code),
         "exp": session_expiry(settings, now=now),
         "sid": secrets.token_hex(16),
     }
     if isinstance(audience, str) and audience:
         claims["aud"] = audience[:255]
-    payload = _encode(
-        json.dumps(claims, separators=(",", ":")).encode("ascii")
-    )
-    return f"{payload}.{_encode(_signature(settings, payload))}"
+    return _sign(settings, claims)
 
 
-def verify_cookie(
+def _verified_claims(
     settings: Settings, value: str | None, *, now: Now = None, audience: str | None = None,
-) -> str | None:
-    """Return the uid of a valid, unexpired cookie, or None for any failure."""
+) -> dict | None:
     if not isinstance(value, str) or len(value) > MAX_COOKIE_LEN:
         return None
     payload, separator, signature = value.partition(".")
@@ -203,20 +232,13 @@ def verify_cookie(
         claims: Any = json.loads(raw)
     except ValueError:
         return None
-    if not isinstance(claims, dict) or type(claims.get("v")) is not int or claims["v"] != 1:
+    if not isinstance(claims, dict) or type(claims.get("v")) is not int or claims["v"] not in (1, 2):
         return None
     uid = claims.get("uid")
     expiry = claims.get("exp")
     if not isinstance(uid, str) or UID.fullmatch(uid) is None:
         return None
     if type(expiry) is not int or expiry <= _epoch(now):
-        return None
-    # Removing an invite must revoke its already-issued sessions as soon as
-    # the application reloads the configuration, not only future logins.
-    active = False
-    for invite_code in settings.invite_codes:
-        active |= hmac.compare_digest(uid, _identity(settings, invite_code))
-    if not active:
         return None
     recorded_audience = claims.get("aud")
     if audience is not None:
@@ -226,31 +248,45 @@ def verify_cookie(
             return None
     elif recorded_audience is not None:
         return None
-    return uid
+    if claims["v"] == 2:
+        if not audience or claims.get("scope") != _browser_scope(settings):
+            return None
+        if settings.local_operator and uid != settings.local_operator:
+            return None
+    else:
+        # Rotating an invite also invalidates existing cookies issued with it.
+        active = False
+        for invite_code in settings.invite_codes:
+            active |= hmac.compare_digest(uid, invite_principal_id(settings, invite_code))
+        if not active:
+            return None
+    return claims
+
+
+def verify_cookie(
+    settings: Settings, value: str | None, *, now: Now = None, audience: str | None = None,
+) -> str | None:
+    claims = _verified_claims(settings, value, now=now, audience=audience)
+    return claims["uid"] if claims else None
 
 
 def optional_principal(request: Request) -> str | None:
-    """Return the authenticated principal, without raising.
-
-    When an account store is installed, only a revocable account session is a
-    login identity.  The legacy invite cookie is not a fallback: an invite code
-    creates an account, it does not authenticate one.  Deployments without the
-    account store keep the development invite session.
-    """
+    """Prefer existing accounts and honor only browser cookies valid for this host."""
     settings = getattr(request.app.state, "settings", None)
     if not isinstance(settings, Settings):
         return None
     accounts = getattr(request.app.state, "accounts", None)
     if accounts is not None:
         verified = accounts.verify_session(request.cookies.get(ACCOUNT_COOKIE))
-        if verified is None:
-            return None
-        account, _session_id = verified
-        return account.principal_id
+        if verified is not None:
+            account, _session_id = verified
+            return account.principal_id
     value = request.cookies.get(settings.cookie_name)
     host = request.headers.get("host") or request.url.netloc
-    principal = verify_cookie(settings, value, audience=host) if value else None
-    if principal is None:
+    claims = _verified_claims(settings, value, audience=host) if value else None
+    if not claims or (accounts is not None and claims["v"] == 1):
+        return None
+    if claims["v"] == 2 and settings.local_operator and not local_workspace_request(request):
         return None
     revocations = getattr(request.app.state, "invite_revocations", None)
     if revocations is not None:
@@ -259,7 +295,9 @@ def optional_principal(request: Request) -> str | None:
                 return None
         except (sqlite3.Error, OSError):
             return None  # An unavailable denylist must not restore revoked access.
-    return principal
+    if claims["v"] == 2:
+        request.state.browser_workspace = True
+    return claims["uid"]
 
 
 def workspace_scope(settings: Settings, uid: str) -> str:
@@ -268,7 +306,7 @@ def workspace_scope(settings: Settings, uid: str) -> str:
 
 
 def require_principal(request: Request) -> str:
-    """FastAPI dependency returning the cookie's uid or raising 401."""
+    """Accept any established browser workspace, including the unbound landing page."""
     uid = optional_principal(request)
     if uid is None:
         raise HTTPException(status_code=401, detail="authentication required")
@@ -280,3 +318,9 @@ def require_principal(request: Request) -> str:
         raise HTTPException(status_code=409, detail="workspace_changed",
                             headers={"X-ForgeFlow-Workspace-Changed": "1"})
     return uid
+
+
+def public_workspace(request: Request) -> bool:
+    """A browser workspace has product access, not deployment operator authority."""
+    return (getattr(request.state, "browser_workspace", False)
+            and not request.app.state.settings.local_operator)

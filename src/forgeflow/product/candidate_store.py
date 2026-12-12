@@ -8,24 +8,9 @@ from pathlib import Path
 from forgeflow.recovery.storage import atomic_json, digest, encoded, read_json, sync_directory
 
 from .candidates import normalize_comparison
+from .case_bindings import validate_comparison_reference as validate_reference
 
 MAX_COMPARISON_BYTES = 4 * 1024 * 1024
-REF_KEYS = {"schema_version", "artifact_sha256", "comparison_id", "version", "root_revision", "selected_plan_id"}
-
-
-def validate_reference(case, value):
-    if (not isinstance(value, dict) or set(value) != REF_KEYS
-            or type(value["schema_version"]) is not int or value["schema_version"] != 1
-            or type(value["version"]) is not int or value["version"] != case.revision["version"]
-            or type(value["root_revision"]) is not int or not 0 < value["root_revision"] <= 10000
-            or not isinstance(value["artifact_sha256"], str)
-            or re.fullmatch(r"[a-f0-9]{64}", value["artifact_sha256"]) is None
-            or not isinstance(value["comparison_id"], str)
-            or re.fullmatch(r"[a-f0-9]{32}", value["comparison_id"]) is None
-            or value["selected_plan_id"] is not None and (not isinstance(value["selected_plan_id"], str)
-                or re.fullmatch(r"[a-f0-9]{64}", value["selected_plan_id"]) is None)):
-        raise ValueError("invalid_comparison_reference")
-    return copy.deepcopy(value)
 
 
 class CandidateStore:
