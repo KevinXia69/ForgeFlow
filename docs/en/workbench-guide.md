@@ -53,15 +53,19 @@ establish factory savings or return on investment.
 
 ## Settings and sessions
 
-The local setup configures the user's chat, document and semantic services.
-Temporary browser model settings apply only to that browser session; they do not
-replace the installed DSH configuration. Sign out revokes the session and clears
-workspace browser state across tabs. A failed sign-out remains retryable and must
-not be shown as successfully completed.
+Open the public site in the same browser profile to continue your cases.
+The site issues a signed cookie automatically. Clearing cookies or letting
+a session expire can end access to an earlier public workspace. Visitors
+share a demonstration company, so use synthetic records only.
+
+The local setup configures your services and binds the existing operator to
+this installation. Browsers on this machine share the local workspace.
+A model key entered in Settings stays in page memory until refresh or a
+workspace change. It leaves the installed provider configuration untouched.
 
 ## Current workspace counts
 
-The guide has no live workspace counts. Tasks and cases show the records visible
-to the signed-in account. Historical example totals are not current task totals.
+Tasks and cases show records visible to the active workspace. The historical
+example has its own archived totals.
 See [current capabilities](current-capabilities.md) and
 [local installation](../LOCAL_INSTALL.md) for the packaged configuration.

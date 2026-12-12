@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from support.fake_odoo20 import FakeOdoo20
@@ -48,6 +49,8 @@ from forgeflow.superagent import (
 from forgeflow.superagent.tasks import answer_attention, link_plan_to_ticket, plan_task
 
 DATABASE_URL = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "")
+# The scenario's two supplier commitments are due on 2026-11-10.
+SCAN_TIME = datetime(2026, 11, 8, tzinfo=UTC)
 pytestmark = pytest.mark.skipif(not DATABASE_URL,
                                 reason="FORGEFLOW_CONTROL_DATABASE_URL not set")
 
@@ -160,9 +163,9 @@ def test_one_chain_from_business_exception_to_verified_recovery() -> None:
     try:
         # -- 1. a business change becomes a meaningful exception ----------
         scanner = SourceScanner(odoo, store, policy="auto_investigate", tenant_id=tenant)
-        assert scanner.scan("odoo20.purchase_order", tenant_id=tenant) == []
+        assert scanner.scan("odoo20.purchase_order", now=SCAN_TIME, tenant_id=tenant) == []
         odoo.records["purchase.order"][7]["state"] = "cancel"
-        events = scanner.scan("odoo20.purchase_order", tenant_id=tenant)
+        events = scanner.scan("odoo20.purchase_order", now=SCAN_TIME, tenant_id=tenant)
         assert [event.condition for event in events] == ["supply_cancelled"]
         tickets = scanner.admit(engine, planner_ctx, events, policy="auto_investigate")
         assert len(tickets) == 1
@@ -376,9 +379,9 @@ def test_a_cancellation_we_caused_does_not_raise_a_new_exception() -> None:
         plain = FakeOdoo20()
         _seed(plain)
         quiet = SourceScanner(plain, store, tenant_id=tenants[1])
-        quiet.scan("odoo20.purchase_order", tenant_id=tenants[1])
+        quiet.scan("odoo20.purchase_order", now=SCAN_TIME, tenant_id=tenants[1])
         plain.records["purchase.order"][8]["state"] = "cancel"
-        events = quiet.scan("odoo20.purchase_order", tenant_id=tenants[1])
+        events = quiet.scan("odoo20.purchase_order", now=SCAN_TIME, tenant_id=tenants[1])
         assert [event.condition for event in events] == ["supply_cancelled"]
 
         # Tenant B: the same change made by our approved execution is absorbed by
@@ -386,11 +389,11 @@ def test_a_cancellation_we_caused_does_not_raise_a_new_exception() -> None:
         executed = FakeOdoo20()
         _seed(executed)
         scanner = SourceScanner(executed, store, tenant_id=tenants[0])
-        scanner.scan("odoo20.purchase_order", tenant_id=tenants[0])
+        scanner.scan("odoo20.purchase_order", now=SCAN_TIME, tenant_id=tenants[0])
         executed.records["purchase.order"][8]["state"] = "cancel"
         assert refresh_observed_state(
             store, tenants[0], executed, object_refs=["purchase.order:8"]) == 1
-        assert scanner.scan("odoo20.purchase_order", tenant_id=tenants[0]) == []
+        assert scanner.scan("odoo20.purchase_order", now=SCAN_TIME, tenant_id=tenants[0]) == []
     finally:
         with store.connection.transaction():
             for tenant in tenants:

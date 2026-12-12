@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from forgeflow.investigation import clarification_v2
+from forgeflow.investigation.guidance import INVESTIGATION_HELP
 from forgeflow.investigation.clarification import (
     PROPOSAL_SCHEMA,
     ClarificationError,
@@ -34,6 +35,7 @@ from forgeflow.investigation.service import (
     Limits,
 )
 from forgeflow.investigation.sources import SourceError, source_error_feedback
+from forgeflow.pi_models import build_models_config
 from forgeflow.recovery.storage import atomic_json, digest, read_json, scope_lock
 
 IMAGE = "forgeflow-investigation-pi:0.85.1-v3"
@@ -226,7 +228,6 @@ class PiCaseWorker:
             runtime["cleanup_error"] = {"type": type(error).__name__, "reason": "worker_cleanup_unconfirmed"}
 
     def _model(self, *, directory, allowance, mode, prompt, dispatch, strategy=None, binding=None):
-        from forgeflow.agents.pi_nebius import INVESTIGATION_HELP, build_models_config
         from forgeflow.budget import PI_BUDGET_EXTENSION
 
         directory = Path(directory)

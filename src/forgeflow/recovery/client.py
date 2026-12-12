@@ -14,9 +14,10 @@ import socket
 import time
 
 from forgeflow.recovery.failure import failure_matches_error, failure_projection
+from forgeflow.recovery.wire import MAX_FRAME_BYTES, encode_frame
 
 DEFAULT_SOCKET = "/run/forgeflow/executor.sock"
-MAX_RESPONSE_BYTES = 65536
+MAX_RESPONSE_BYTES = MAX_FRAME_BYTES
 SCHEMA_VERSION = 1
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
@@ -101,10 +102,9 @@ def _bad_response(reason: str) -> ExecutorError:
 
 def _canonical_line(payload: dict) -> bytes:
     try:
-        text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return encode_frame(payload)
     except (TypeError, ValueError):
         raise ExecutorError("invalid_field", reason="payload is not JSON") from None
-    return text.encode("utf-8") + b"\n"
 
 
 def _remaining(deadline: float) -> float:

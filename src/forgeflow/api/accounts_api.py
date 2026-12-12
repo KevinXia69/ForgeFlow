@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import os
+from contextlib import contextmanager
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -78,15 +79,20 @@ class ResetCompleteRequest(BaseModel):
     new_password: str = Field(min_length=10, max_length=512)
 
 
-def _error(error: AccountError):
-    raise HTTPException(status_code=_STATUS.get(error.code, 400),
-                        detail=error.code) from None
+@contextmanager
+def _account_errors():
+    try:
+        yield
+    except AccountError as error:
+        raise HTTPException(status_code=_STATUS.get(error.code, 400), detail=error.code) from None
 
 
-def _set_cookie(response: Response, settings, token: str) -> None:
+def _session_response(response: Response, settings, session) -> dict[str, Any]:
     response.set_cookie(
-        ACCOUNT_COOKIE, token, max_age=SESSION_TTL_SECONDS, path="/",
+        ACCOUNT_COOKIE, session.token, max_age=SESSION_TTL_SECONDS, path="/",
         httponly=True, samesite="strict", secure=settings.secure_cookie)
+    return {"mfa_required": False, "account": session.account.as_dict(),
+            "expires_at": session.expires_at}
 
 
 def install_account_routes(app, store: AccountStore, settings) -> None:
@@ -103,42 +109,32 @@ def install_account_routes(app, store: AccountStore, settings) -> None:
             raise HTTPException(status_code=403, detail="bootstrap_disabled")
         if not hmac.compare_digest(configured, body.token):
             raise HTTPException(status_code=403, detail="bootstrap_token_invalid")
-        try:
+        with _account_errors():
             account, secret = store.bootstrap(
                 email=body.email, password=body.password,
                 tenant_id=body.tenant_id, display_name=body.display_name)
-        except AccountError as error:
-            _error(error)
         return {"account": account.as_dict(), "mfa_secret": secret}
 
     @app.post("/api/accounts/login")
     def login(body: LoginRequest, response: Response,
               request: Request) -> dict[str, Any]:
         client = request.client.host if request.client else "unknown"
-        try:
+        with _account_errors():
             result = store.login(email=body.email, password=body.password,
                                  client=client)
-        except AccountError as error:
-            _error(error)
         if result.get("mfa_required"):
             return {"mfa_required": True, "challenge": result["challenge"]}
         session = result["session"]
-        _set_cookie(response, settings, session.token)
-        return {"mfa_required": False, "account": session.account.as_dict(),
-                "expires_at": session.expires_at}
+        return _session_response(response, settings, session)
 
     @app.post("/api/accounts/mfa")
     def verify_mfa(body: MfaRequest, response: Response,
                    request: Request) -> dict[str, Any]:
         client = request.client.host if request.client else "unknown"
-        try:
+        with _account_errors():
             session = store.verify_mfa(challenge=body.challenge, code=body.code,
                                        client=client)
-        except AccountError as error:
-            _error(error)
-        _set_cookie(response, settings, session.token)
-        return {"mfa_required": False, "account": session.account.as_dict(),
-                "expires_at": session.expires_at}
+        return _session_response(response, settings, session)
 
     @app.delete("/api/accounts/session", status_code=204)
     def logout(request: Request, response: Response) -> Response:
@@ -152,98 +148,76 @@ def install_account_routes(app, store: AccountStore, settings) -> None:
 
     @app.post("/api/accounts/activate", status_code=201)
     def activate(body: ActivateRequest) -> dict[str, Any]:
-        try:
+        with _account_errors():
             account, secret = store.activate(
                 code=body.code, password=body.password,
                 display_name=body.display_name)
-        except AccountError as error:
-            _error(error)
         return {"account": account.as_dict(), "mfa_secret": secret}
 
     @app.post("/api/accounts/invites", status_code=201)
     def invite(body: InviteRequest,
                principal: str = Depends(require_principal)) -> dict[str, Any]:
-        try:
+        with _account_errors():
             code = store.invite(admin_principal_id=principal,
                                 email=body.email, role=body.role)
-        except AccountError as error:
-            _error(error)
         return {"code": code, "email": body.email.lower(), "role": body.role}
 
     @app.get("/api/accounts/members")
     def members(principal: str = Depends(require_principal)) -> list[dict[str, Any]]:
-        try:
+        with _account_errors():
             return store.members(admin_principal_id=principal)
-        except AccountError as error:
-            _error(error)
 
     @app.post("/api/accounts/members/{account_id}/role")
     def set_role(account_id: str, body: RoleRequest,
                  principal: str = Depends(require_principal)) -> dict[str, Any]:
-        try:
+        with _account_errors():
             return store.set_role(admin_principal_id=principal,
                                   account_id=account_id, role=body.role)
-        except AccountError as error:
-            _error(error)
 
     @app.post("/api/accounts/members/{account_id}/mfa")
     def issue_mfa(account_id: str,
                   principal: str = Depends(require_principal)) -> dict[str, Any]:
-        try:
+        with _account_errors():
             secret = store.issue_mfa_secret(admin_principal_id=principal,
                                             account_id=account_id)
-        except AccountError as error:
-            _error(error)
         return {"account_id": account_id, "mfa_secret": secret}
 
     @app.post("/api/accounts/members/{account_id}/disable")
     def disable(account_id: str,
                 principal: str = Depends(require_principal)) -> dict[str, Any]:
-        try:
+        with _account_errors():
             revoked = store.disable(admin_principal_id=principal,
                                     account_id=account_id)
-        except AccountError as error:
-            _error(error)
         return {"account_id": account_id, "state": "disabled",
                 "revoked_sessions": revoked}
 
     @app.post("/api/accounts/password/reset", status_code=201)
     def create_reset(body: ResetRequest,
                      principal: str = Depends(require_principal)) -> dict[str, Any]:
-        try:
+        with _account_errors():
             token = store.create_reset(admin_principal_id=principal,
                                        email=body.email)
-        except AccountError as error:
-            _error(error)
         return {"token": token}
 
     @app.post("/api/accounts/password/complete")
     def complete_reset(body: ResetCompleteRequest) -> dict[str, Any]:
-        try:
+        with _account_errors():
             store.reset_password(token=body.token, password=body.new_password)
-        except AccountError as error:
-            _error(error)
         return {"ok": True}
 
     @app.get("/api/accounts/sessions")
     def sessions(principal: str = Depends(require_principal)) -> list[dict[str, Any]]:
-        try:
+        with _account_errors():
             return store.sessions(principal_id=principal)
-        except AccountError as error:
-            _error(error)
 
     @app.post("/api/accounts/sessions/revoke")
     def revoke_sessions(principal: str = Depends(require_principal)) -> dict[str, Any]:
-        try:
+        with _account_errors():
             revoked = store.revoke_account(principal)
-        except AccountError as error:
-            _error(error)
         return {"revoked_sessions": revoked}
 
     @app.get("/api/accounts/audit")
     def audit(principal: str = Depends(require_principal),
               limit: int = 100) -> list[dict[str, Any]]:
-        try:
+        with _account_errors():
             return store.audit(admin_principal_id=principal, limit=limit)
-        except AccountError as error:
-            _error(error)

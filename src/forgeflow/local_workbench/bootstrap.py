@@ -9,26 +9,11 @@ import hashlib
 import uuid
 from pathlib import Path
 
-from forgeflow.superagent.store import ControlStore
+from forgeflow.control.store import ControlStore
 
 
 class BootstrapError(ValueError):
     """Stable local errors safe for installer output."""
-
-
-def _settings(config: dict):
-    from forgeflow.api.settings import create_settings
-
-    return create_settings(config["env"])
-
-
-def _principal(config: dict) -> str:
-    from forgeflow.api.auth import _identity
-
-    settings = _settings(config)
-    if len(settings.invite_codes) != 1:
-        raise BootstrapError("local_single_operator_invite_required")
-    return _identity(settings, settings.invite_codes[0])
 
 
 def _adapter(config: dict):
@@ -51,7 +36,7 @@ def _identity(config: dict, adapter) -> dict:
         raise BootstrapError("local_odoo_contract_incomplete")
     return {"installation_id": str(uuid.UUID(config["installation_id"])),
             "tenant_id": config["env"]["FORGEFLOW_CONTROL_TENANT_ID"],
-            "principal_id": _principal(config), "odoo_user_id": uid,
+            "principal_id": config["env"]["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"], "odoo_user_id": uid,
             "company_id": int(companies[0])}
 
 
@@ -205,7 +190,7 @@ def doctor(config: dict) -> dict:
                 "SELECT installation_id,principal_id,reference_complete FROM "
                 "forgeflow_local_installation WHERE singleton").fetchone()
             ok = bool(row and str(row["installation_id"]) == config["installation_id"]
-                      and row["principal_id"] == _principal(config) and row["reference_complete"])
+                      and row["principal_id"] == config["env"]["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"] and row["reference_complete"])
             rows = store.connection.execute(
                 "SELECT DISTINCT kind FROM control_service_heartbeats WHERE "
                 "(tenant_id=%s OR tenant_id IS NULL) AND last_seen>now()-interval '90 seconds'",

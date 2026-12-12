@@ -1,8 +1,9 @@
 # ForgeFlow Web Workbench
 
-English-only React source for the ForgeFlow Cases workbench. This is the
-public frontend copy: it keeps the full workbench flow while removing the
-private bilingual locale data. There is no language switcher in this copy.
+English-only React entry points for the ForgeFlow Cases workbench. Both
+editions use the components, base stylesheet and English messages under
+`web/src/shared`. The public source export includes that directory alongside
+its English-only entry points.
 
 ## What the workbench includes
 
@@ -20,10 +21,10 @@ private bilingual locale data. There is no language switcher in this copy.
   a receipt after execution.
 - **Evidence** view for historical runs, plans, approvals, and verifier
   metadata.
-- **Settings** for the platform model and connection testing. Hosted mode locks
-  model overrides. Local/review mode may accept an optional browser-local
-  OpenAI-compatible configuration; the platform key is never sent to a browser.
-- **Login** with the invitation-code flow used by the local API.
+- **Settings** for connection tests and an optional model override when
+  allowed by the server. Browser model keys stay in memory only until refresh.
+- **Direct access** to a browser workspace. Open the site and start working
+  without creating an account or entering an invitation code.
 
 When product execution is unavailable, the Cases view shows a clearly labelled
 read-only demo case. The demo case never writes to an ERP.
@@ -37,35 +38,29 @@ read-only demo case. The demo case never writes to an ERP.
 ## Build
 
 ```bash
-cd web-public
+cd web
 npm ci
 npm run typecheck
 npm run build
 ```
 
-`npm run build` writes the static bundle to `web-public/dist`. The Vite base path is
+`npm run build` writes the static bundle to `web/dist`. The Vite base path is
 `/app/`, so serve `dist` at that path behind the ForgeFlow API. The frontend
 uses same-origin requests under `/api/`.
 
-## Local preview
+## Local development
 
-```bash
-cd web-public
-npm run preview
-```
-
-The preview server prints the URL to open. API requests need the ForgeFlow API
-on the same origin; without it, only the login shell is reachable unless API
-responses are stubbed.
+With the configured API on `127.0.0.1:8000`, run `npm run dev` in `web/`.
+Open the printed URL under `/app/`. Vite proxies API requests to the local API.
 
 ## Browser smoke test
 
-The smoke test stubs the API, logs in, opens the Cases queue and demo case,
+The smoke test stubs the API, opens the Cases queue and demo case,
 checks Decision, Inbox, Activity, Ask this case, Evidence, Settings, and
 asserts that no Chinese characters appear in the rendered page.
 
 ```bash
-cd web-public
+cd web
 npm run build
 npm run smoke
 ```
@@ -76,39 +71,21 @@ at `/app/`, and removes its temporary mount after the check. An optional
 It uses the installed Chrome channel through `playwright-core`; it does not
 download a browser or call a model or ERP.
 
+To exercise a real temporary API and Chrome, run `npm run test:direct-workspace`
+after installing the Python environment in the [repository root](../README.md#source-setup).
+This covers first entry, refresh, stale-tab rejection and workspace isolation
+across local, installed-operator and hosted configurations.
+
 ## Source layout
 
-```text
-web-public/
-  index.html
-  package.json
-  package-lock.json
-  tsconfig.json
-  vite.config.ts
-  src/
-    App.tsx            workbench shell and routing
-    CasesView.tsx      queue, saved views, case loading/creation
-    CaseDetail.tsx     detail, decision, inbox, receipt panels
-    CaseChat.tsx       case-scoped Q&A drawer
-    Assistant.tsx      Knowledge chat and shared chat surface
-    Activity.tsx       activity trace panel
-    SettingsDialog.tsx model settings
-    i18n.tsx           the single English message dictionary
-    caseUi.ts          case formatting and deterministic answers
-    runLabels.ts       English task labels and safe fallbacks
-```
-
-## Policy
-
-This copy is English-only and contains no Chinese source strings, comments, or
-assets. The public repository checker in `scripts/check_public_repo.py` scans
-the parent export, including this directory, for CJK text, blocked vendor
-terms, user-home paths, private keys, and credentials.
+The entry point, English messages, configuration and public components are in
+`web/src/`. Shared React views, API access and browser workspace handling live
+in `web/src/shared/`. Use `@workbench` and `@forgeflow/workbench-ui` to import
+these directories respectively. Run `uv run python scripts/check_distribution.py .`
+from the repository root to check imports and release inputs.
 
 ## License
 
 ForgeFlow is released under the Apache License 2.0. See the repository
 `LICENSE` and `NOTICE` for the full text and third-party attribution.
-
-## Attribution
 

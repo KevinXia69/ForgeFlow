@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Mapping
 
-from ..superagent.store import ControlStore
+from ..control.store import ControlStore
 
 MICROS = 1_000_000
 

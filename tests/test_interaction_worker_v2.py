@@ -12,7 +12,7 @@ from test_continuation_default_strategy import waiting_reply
 from test_investigation_worker import identity, worker
 
 from forgeflow.investigation import clarification_v2 as v2
-from forgeflow.investigation import runtime
+from forgeflow.api import continuation_workbench as runtime
 from forgeflow.investigation.cases import CaseError
 from forgeflow.investigation.worker import reply_system_help
 from forgeflow.recovery.storage import atomic_json, digest, read_json
@@ -45,6 +45,31 @@ def test_legacy_reply_v2_default_and_explicit_v1_binding_is_unchanged(configured
     assert newer.create_inputs("owner")["reply_contract_version"] == 2
     with pytest.raises(ValueError, match="continuation_runtime_binding_changed"):
         runtime.build_runtime(**options, reply_contract_version=1)
+
+
+def test_relocated_pi_binding_reopens_only_the_reviewed_old_runtime(configured, monkeypatch):
+    app, _, _, _ = runtime.build_runtime(**configured)
+    path = configured["root"] / "runtime-binding.json"
+    current = read_json(path)
+    old = {**current, "reply_semantics": {"revision": "interaction-repair-v1", "source_sha256": {
+        "clarification.py": "4d8d418ec5f098172e2dbec08a5e85c01c71b08221a99d5efdeee58fab3d5c88",
+        "clarification_v2.py": "c260835d075a9db0d42bbd12bc6a1040fb014411bbb9013f751b25fcc968f216",
+        "worker.py": "e22b4aa567efc35ef516a036306d03967fac22f27f2d028127345b87fc9c231b",
+    }}}
+    atomic_json(path, old, replace=True)
+    original = path.read_bytes()
+    reopened, _, _, _ = runtime.build_runtime(**configured)
+    assert reopened.state.continuation_runtime_sha256 == digest(old)
+    assert app.state.continuation_runtime_sha256 == digest(current)
+    assert path.read_bytes() == original
+    with pytest.raises(ValueError, match="continuation_runtime_binding_changed"):
+        runtime.build_runtime(**configured, strategy="interactive")
+    changed = copy.deepcopy(current["reply_semantics"])
+    changed["source_sha256"]["pi_models.py"] = "0" * 64
+    monkeypatch.setattr(runtime, "reply_semantics_binding", lambda: changed)
+    with pytest.raises(ValueError, match="continuation_runtime_binding_changed"):
+        runtime.build_runtime(**configured)
+    assert path.read_bytes() == original
 
 
 def test_real_v2_case_proposal_confirmation_and_original_manifest(configured, monkeypatch):

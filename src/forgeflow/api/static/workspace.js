@@ -15,10 +15,10 @@ function retire() {
 
 export async function workspaceFetch(path, options = {}) {
   if (retired) throw new Error("workspace_retired");
-  const login = path === "/api/auth/session" && options.method === "POST";
-  const bound = !login && path !== "/api/config";
+  const opening = path === "/api/auth/guest" && options.method === "POST";
+  const bound = !opening && path !== "/api/config";
   if (bound && !scope && path !== "/api/auth/me") {
-    throw Object.assign(new Error("login_required"), {status: 401});
+    throw Object.assign(new Error("workspace_unavailable"), {status: 401});
   }
   const headers = new Headers(options.headers);
   if (bound && scope) headers.set("X-ForgeFlow-Workspace", scope);
@@ -28,7 +28,7 @@ export async function workspaceFetch(path, options = {}) {
     throw Object.assign(new Error("workspace_retired"), {status: response.status});
   }
   if (retired) throw new Error("workspace_retired");
-  if (login && response.ok) {
+  if (opening && response.ok) {
     try { localStorage.setItem(sessionChange, crypto.randomUUID()); } catch { /* Focus also rechecks. */ }
     if (scope) { retire(); throw new Error("workspace_retired"); }
   }
@@ -36,8 +36,15 @@ export async function workspaceFetch(path, options = {}) {
 }
 
 export async function bindWorkspace() {
-  const response = await workspaceFetch("/api/auth/me");
-  if (!response.ok) throw Object.assign(new Error("login_required"), {status: response.status});
+  async function resolveIdentity() {
+    const current = await workspaceFetch("/api/auth/me");
+    if (current.status !== 401 || scope) return current;
+    return workspaceFetch("/api/auth/guest", {method: "POST"});
+  }
+  const response = navigator.locks
+    ? await navigator.locks.request("forgeflow-open-workspace", resolveIdentity)
+    : await resolveIdentity();
+  if (!response.ok) throw Object.assign(new Error("workspace_unavailable"), {status: response.status});
   const identity = await response.json();
   if (scope && scope !== identity.scope_id) retire();
   if (!identity.scope_id || retired) throw new Error("workspace_unavailable");

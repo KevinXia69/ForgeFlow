@@ -543,9 +543,30 @@ RESOLVER_VERSION = "business-object-resolver-v2"
 ORDER_FIELDS = ["id", "name", "state", "partner_id", "date_planned", "amount_total",
                 "currency_id", "company_id", "write_date", "partner_ref"]
 
-LINE_FIELDS = ["id", "product_id", "product_qty", "uom_id", "price_unit",
+LINE_FIELDS = ["id", "display_type", "product_id", "product_qty", "uom_id", "price_unit",
                "qty_received", "date_planned", "company_id", "write_date"]
 
+
+PURCHASE_LINE_REVIEW_LIMIT = 500
+
+
+def read_purchase_order_lines(adapter, order_id: int) -> tuple[list[dict], dict[str, Any]]:
+    domain = [("order_id", "=", int(order_id))]
+    lines = adapter.search_read(
+        "purchase.order.line", domain, LINE_FIELDS,
+        limit=PURCHASE_LINE_REVIEW_LIMIT, order="id asc")
+    # The RPC adapter caps a single request at 500. Probe one extra row
+    # instead of asking for 501 and mistaking a capped page for a full list.
+    more = (adapter.search_read(
+        "purchase.order.line", domain, ["id"], limit=1,
+        offset=PURCHASE_LINE_REVIEW_LIMIT, order="id asc")
+        if len(lines) == PURCHASE_LINE_REVIEW_LIMIT else [])
+    truncated = bool(more) or len(lines) > PURCHASE_LINE_REVIEW_LIMIT
+    return lines[:PURCHASE_LINE_REVIEW_LIMIT], {
+        "complete": not truncated, "lines_complete": not truncated,
+        "truncated": truncated, "line_limit": PURCHASE_LINE_REVIEW_LIMIT,
+        "reason": "purchase_order_line_limit_exceeded" if truncated else "",
+    }
 
 def _display(value: Any) -> str:
     if isinstance(value, (list, tuple)) and len(value) >= 2:

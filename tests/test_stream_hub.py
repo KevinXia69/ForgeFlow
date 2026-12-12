@@ -317,7 +317,6 @@ def test_restoring_completed_turns_obeys_memory_capacity(tmp_path):
     journal = TurnJournal(tmp_path / "journal", max_records=10)
     for index in range(5):
         job = StreamJob(f"done-{index}", (), on_finish=journal.save)
-        job._done = True
         journal.save(job.snapshot())
     hub = AssistantStreamHub(max_jobs=2, journal=journal)
     restored = [hub.get(f"done-{index}") for index in range(5)]
@@ -350,7 +349,6 @@ def test_expired_journal_record_is_not_restored(tmp_path):
 
     journal = TurnJournal(tmp_path / "journal", retention_seconds=1)
     job = StreamJob("expired", (), on_finish=journal.save)
-    job._done = True
     record = job.snapshot()
     record["updated_at"] = time.time() - 2
     journal.save(record)
@@ -364,13 +362,13 @@ def test_restored_turn_inherits_its_original_age(tmp_path):
 
     journal = TurnJournal(tmp_path / "journal", retention_seconds=100)
     job = StreamJob("aged", (), on_finish=journal.save)
-    job._done = True
     record = job.snapshot()
     record["updated_at"] = time.time() - 60
     journal.save(record)
     hub = AssistantStreamHub(retention_seconds=100, journal=journal)
-    assert hub.get("aged") is not None
-    age = time.monotonic() - hub._finished_at["aged"]
+    restored = hub.get("aged")
+    assert restored is not None and restored.idle_since is not None
+    age = time.monotonic() - restored.idle_since
     assert age > 50
 
 
@@ -438,7 +436,6 @@ def test_delayed_start_reuses_a_complete_journal_record(tmp_path):
     assert first.done and calls == ["run"]
     # Simulate memory eviction while the complete journal record remains.
     hub._jobs.clear()
-    hub._finished_at.clear()
     created = []
     second = hub.start("same-turn", lambda: calls.append("again"), request_hash="same",
                        reuse_completed=True, on_create=lambda: created.append(True))
@@ -460,7 +457,6 @@ def test_legacy_repeat_recomputes_even_when_a_complete_record_exists(tmp_path):
     first._thread.join(2)
     assert first.done
     hub._jobs.clear()
-    hub._finished_at.clear()
 
     def second_producer():
         calls.append("second")

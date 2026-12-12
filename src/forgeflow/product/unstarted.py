@@ -16,11 +16,11 @@ from forgeflow.approval import NONCE, Approval
 from forgeflow.contract import contract_from_payload
 from forgeflow.planning.objectives import bound_objective
 from forgeflow.product.reconciliation import _journal
+from forgeflow.recovery.artifacts import ARTIFACTS, checked_id, verify_sources
 from forgeflow.recovery.journal import plan_digest
 from forgeflow.recovery.product_constraints import load_constraints
 from forgeflow.recovery.product_versions import ProductVersions, VersionError, owner_scope
 from forgeflow.recovery.scope_guard import ScopeGuard
-from forgeflow.recovery.service import ARTIFACTS, checked_id, verify_sources
 from forgeflow.recovery.storage import digest, read_json, scope_lock, sync_directory
 
 

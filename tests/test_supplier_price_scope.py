@@ -10,6 +10,7 @@ from forgeflow.integrations.odoo20.procurement import (
     ProcurementError,
     _offers,
     collect_replacement_case,
+    collect_replacement_cases,
 )
 from forgeflow.superagent.manufacturing import _offer
 
@@ -45,7 +46,7 @@ class Prices:
         if model == "purchase.order.line":
             if domain == [("order_id", "=", 5)]:
                 return [{"id": 8, "product_id": [42, "Relay"], "product_qty": 3,
-                         "qty_received": 0, "date_planned": "2024-01-15 09:00:00"}]
+                         "qty_received": 0, "uom_id": [1, "Units"], "date_planned": "2024-01-15 09:00:00"}]
             return []
         if model == "product.product":
             return [PRODUCT]
@@ -107,6 +108,80 @@ def test_no_applicable_purchase_prices_produces_a_shortfall():
     plan = case.planner().solve()
     assert plan.unmet == 3
     assert not plan.executable
+
+
+class OrderLines(Prices):
+    def __init__(self, lines, incoming=()):
+        super().__init__([price()])
+        self.lines, self.incoming = lines, incoming
+
+    def search_read(self, model, domain, fields, limit=100, **kwargs):
+        if model == "purchase.order.line":
+            rows = self.lines if domain == [("order_id", "=", 5)] else self.incoming
+            offset = kwargs.get("offset", 0)
+            return [{key: row[key] for key in fields if key in row} for row in rows[offset:offset + limit]]
+        if model == "product.product":
+            return [{**PRODUCT, "id": domain[0][2]}]
+        return super().search_read(model, domain, fields, limit=limit, **kwargs)
+
+
+def purchase_line(line_id, product, ordered, received, **fields):
+    return {"id": line_id, "product_id": [product, str(product)], "uom_id": [1, "Units"],
+            "product_qty": ordered, "qty_received": received,
+            "date_planned": "2024-01-15 09:00:00", **fields}
+
+
+def test_replacement_orders_only_remaining_lines_and_excludes_received_products():
+    adapter = OrderLines([
+        purchase_line(1, 42, 10, 4),
+        purchase_line(2, 42, 2, 5, date_planned="2024-01-11 09:00:00"),
+        purchase_line(3, 43, 3, 3),
+        {"id": 4, "display_type": "line_note", "product_id": False},
+    ])
+    cases = collect_replacement_cases(adapter, order_id=5, today=date(2024, 1, 10))
+    assert len(cases) == 1
+    case = cases[0]
+    assert (case.product["id"], case.required_quantity, case.due_date) == (42, 6, date(2024, 1, 15))
+    assert case.planner().solve().buy_by_supplier() == {"partner:10": 6}
+    with pytest.raises(ProcurementError, match="commitment_not_replaceable"):
+        collect_replacement_case(adapter, order_id=5, product_id=43)
+    with pytest.raises(ProcurementError, match="commitment_not_replaceable"):
+        collect_replacement_cases(OrderLines([purchase_line(1, 42, 10, 10)]), order_id=5)
+
+
+@pytest.mark.parametrize("ordered,received,fields,code", [
+    (-1, 0, {}, "commitment_quantity_invalid"),
+    (10, -1, {}, "commitment_quantity_invalid"),
+    (10, None, {}, "commitment_quantity_invalid"),
+    (float("nan"), 0, {}, "commitment_quantity_invalid"),
+    (10, 0, {"uom_id": [2, "Boxes"]}, "replacement_unit_mismatch"),
+    (10, 0, {"uom_id": False}, "replacement_unit_mismatch"),
+    (10, 0, {"uom_id": 1.5}, "replacement_unit_mismatch"),
+    (10, 0.4, {}, "replacement_fractional_quantity_unsupported"),
+])
+def test_unsupported_source_quantities_stop_before_solving(ordered, received, fields, code):
+    adapter = OrderLines([purchase_line(1, 42, ordered, received, **fields)])
+    with pytest.raises(ProcurementError, match=code):
+        collect_replacement_cases(adapter, order_id=5)
+
+
+def test_collector_and_review_share_the_complete_purchase_line_limit():
+    lines = [purchase_line(i, 42, 1, 1) for i in range(1, 500)]
+    lines.append(purchase_line(500, 42, 3, 1))
+    assert collect_replacement_cases(OrderLines(lines), order_id=5)[0].required_quantity == 2
+    lines.append(purchase_line(501, 42, 1, 0))
+    with pytest.raises(ProcurementError, match="purchase_order_lines_incomplete"):
+        collect_replacement_cases(OrderLines(lines), order_id=5)
+
+
+def test_partial_receipts_can_sum_to_exact_whole_units_and_incoming_units_must_match():
+    rows = [purchase_line(1, 42, 1.9, 1.1), purchase_line(2, 42, 1.2, 1)]
+    assert collect_replacement_cases(OrderLines(rows), order_id=5)[0].required_quantity == 1
+    for changes, code in [({"uom_id": [2, "Boxes"]}, "replacement_unit_mismatch"),
+                          ({"qty_received": 0.5}, "replacement_fractional_quantity_unsupported")]:
+        incoming = {**purchase_line(3, 42, 1, 0, order_id=[10, "PO"]), **changes}
+        with pytest.raises(ProcurementError, match=code):
+            collect_replacement_cases(OrderLines(rows, [incoming]), order_id=5, today=date(2024, 1, 10))
 
 
 def test_no_applicable_component_prices_returns_no_manufacturing_offer():

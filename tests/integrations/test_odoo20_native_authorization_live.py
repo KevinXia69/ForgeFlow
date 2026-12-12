@@ -11,7 +11,7 @@ import time
 import uuid
 import xmlrpc.client
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from urllib.parse import urlparse
 
@@ -239,6 +239,68 @@ def test_direct_approval_executes_and_replays_original_attempt(native):
     assert native.snapshot(plan) == before
     assert before["order"][0]["state"] == "cancel"
     assert len(before["operations"]) == 1
+
+
+@pytest.mark.parametrize("goal", ["commitment", "receipt"])
+def test_native_replacement_rechecks_original_demand_after_confirmation_and_receipt(native, goal):
+    from forgeflow.integrations.odoo20 import Odoo20Adapter, Odoo20BusinessService, Odoo20Config
+
+    admin = native.admin
+    company = native.companies[0]
+    admin.company = company
+    partner = admin.create("res.partner", {"name": "Replacement goal supplier", "supplier_rank": 1})
+    product = admin.create("product.product", {"name": "Replacement goal material", "type": "consu",
+                                               "is_storable": True, "company_id": company})
+    due = (datetime.now(UTC) + timedelta(days=3)).strftime("%Y-%m-%d 09:00:00")
+    line = {"product_id": product, "product_qty": 10, "price_unit": 2, "date_planned": due}
+    source = admin.create("purchase.order", {"partner_id": partner, "company_id": company,
+                          "picking_type_id": native.picking_types[company], "order_line": [(0, 0, line)]})
+    try:
+        admin.call("purchase.order", "button_cancel", [[source]])
+    except xmlrpc.client.Fault as exc:
+        assert "None" in exc.faultString  # Some Odoo methods return void over XML-RPC.
+    adapter = Odoo20Adapter(Odoo20Config(admin.url, admin.database, admin.login, admin.password,
+                                         company_id=company))
+    facts = Odoo20BusinessService(adapter).snapshot_purchase_order(source)
+    assert facts["order"]["state"] == "cancel"
+    facts["replacement_goal"] = goal
+    uom = facts["lines"][0]["uom_id"]
+    currency = admin.rows("res.company", [("id", "=", company)], ["currency_id"])[0]["currency_id"][1]
+    actions = [{"action_id": "buy", "type": "create_purchase_order", "target_model": "purchase.order",
+                "target_id": 0, "quantity": 10, "unit": uom[1], "currency": currency,
+                "params": {"partner_id": partner, "confirm": False, "lines": [line]}}]
+    exception = admin.create("forgeflow.exception_event", {"name": "Restore cancelled supply",
+                             "company_id": company, "event_type": "supplier_disruption",
+                             "occurred_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")})
+    plan_id = native.planner.call(PLAN, "forgeflow_prepare",
+                                  [[], exception, actions, facts, "native-isolated-acceptance"])
+    row = native.planner.rows(PLAN, [("id", "=", plan_id)],
+                              ["version", "plan_digest", "action_digest"])[0]
+    native.approve({"id": plan_id, "review": {"expected_plan_version": row["version"],
+                    "expected_plan_digest": row["plan_digest"], "expected_action_digest": row["action_digest"]}})
+    applied = native.executor.call(PLAN, "forgeflow_apply_plan", [[plan_id], "buy", "native-isolated-executor"])
+    assert applied["state"] == "executed", applied
+    replacement = applied["actions"][0]["readback"]["id"]
+
+    def verify():
+        return native.executor.call(PLAN, "forgeflow_verify", [[plan_id]])
+
+    assert verify()["outstanding_goal"]["goal"] == goal
+    operation_domain = [("operation_id", "=", applied["actions"][0]["operation_id"])]
+    pending_receipts = admin.rows(RECEIPT, operation_domain, ["state"])
+    assert verify()["status"] == "unknown"
+    assert admin.rows(RECEIPT, operation_domain, ["state"]) == pending_receipts
+    assert admin.rows("forgeflow.exception_event", [("id", "=", exception)], ["state"])[0]["state"] == "verifying"
+    admin.call("purchase.order", "button_confirm", [[replacement]])
+    if goal == "receipt":
+        assert verify()["status"] == "unknown"
+        move = admin.rows("stock.move", [("purchase_line_id", "=", applied["actions"][0]["readback"]["line_id"])],
+                          ["picking_id"])[0]
+        admin.call("stock.move", "write", [[move["id"]], {"quantity": 10, "picked": True}])
+        admin.call("stock.picking", "button_validate", [[move["picking_id"][0]]])
+    assert verify()["status"] == "verified"
+    assert admin.rows("forgeflow.exception_event", [("id", "=", exception)], ["state"])[0]["state"] == "resolved"
+    assert len(admin.rows(OPERATION, [("plan_id", "=", plan_id)], ["id"])) == 1
 
 
 def test_existing_decision_operation_and_receipt_cannot_be_edited_or_deleted(native):

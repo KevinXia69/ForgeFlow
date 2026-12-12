@@ -9,7 +9,7 @@ from test_investigation_continuation import confirm, make_system, proposed, wait
 
 from forgeflow.investigation.cases import RESOURCE_FIELDS, CaseError, InvestigationCases
 from forgeflow.investigation.continuation import ContinuationCoordinator
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.investigation.intake import task_template
 from forgeflow.recovery.storage import atomic_json, read_json
 

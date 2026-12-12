@@ -70,7 +70,8 @@ class ImportAdapter:
 @pytest.fixture
 def imports(tmp_path, monkeypatch):
     from forgeflow.integrations import odoo20
-    from forgeflow.superagent import bindings, store
+    from forgeflow.control import bindings, store
+    from forgeflow.superagent import bindings as agent_bindings
 
     adapter = ImportAdapter()
     identity = SimpleNamespace(role="admin", odoo_uid=7, tenant="tenant-a")
@@ -80,7 +81,7 @@ def imports(tmp_path, monkeypatch):
     monkeypatch.setattr(odoo20, "Odoo20Adapter", lambda config: adapter)
     monkeypatch.setattr(store, "ControlStore", lambda url: SimpleNamespace(
         migrate=lambda: None, close=lambda: None))
-    monkeypatch.setattr(bindings, "principal_context", lambda *a, **kw:
+    monkeypatch.setattr(agent_bindings, "principal_context", lambda *a, **kw:
                         SimpleNamespace(tenant_id=identity.tenant,
                                         roles=frozenset({Role(identity.role)}))
                         if identity.role else None)

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import logging
 import os
@@ -25,6 +24,15 @@ from forgeflow.odoo_credentials import read_key
 from forgeflow.planning.live import collect_snapshot, validate_request
 from forgeflow.planning.objectives import bound_objective, canonical_objectives
 from forgeflow.planning.tool import SolverFailure, solve_blueprint
+from forgeflow.recovery.artifacts import (
+    ARTIFACTS,
+    PLAN_ID,
+    RecoveryError,
+    checked_id,
+    validate_retention_profile,
+    verify_retention_binding,
+    verify_sources,
+)
 from forgeflow.recovery.change_set import ChangeSetError, build_change_set, validate_projection
 from forgeflow.recovery.failure import failure_projection
 from forgeflow.recovery.journal import ExecutionStopped, Journal, execute, plan_digest
@@ -49,12 +57,6 @@ from forgeflow.recovery.storage import (
 
 STORE = Path("/home/forgeflow/logs/recovery")
 BUNDLE = Path(__file__).resolve().parents[2]
-PLAN_ID = re.compile(r"[a-f0-9]{64}")
-ARTIFACTS = ("request", "snapshot", "blueprint", "plan", "change-set", "baseline", "binding")
-
-
-class RecoveryError(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -72,39 +74,6 @@ class ExecutionGrant:
     approver: str
 
 
-def verify_sources(bundle: Path):
-    provenance = read_json(bundle / "provenance.json")
-    files = provenance.get("files_sha256", {})
-    if provenance.get("recovery_enabled") is not True or not files:
-        raise RecoveryError("recovery_bundle_required")
-    for name, expected in files.items():
-        relative = Path(name)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise RecoveryError("invalid_source_manifest")
-        path = bundle / relative
-        if path.is_symlink() or not path.is_file():
-            raise RecoveryError("source_file_missing")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise RecoveryError("source_bytes_changed")
-    required = {"recover.py", "forgeflow/recovery/" + "service.py"}
-    required |= {"forgeflow/recovery/" + n + ".py" for n in (
-        "compiler", "readback", "scope_guard", "change_set", "journal", "odoo", "storage", "margin", "compatibility")}
-    required |= {"forgeflow/approval.py", "forgeflow/contract.py",
-                 "forgeflow/odoo_credentials.py"}
-    required |= {"forgeflow/recovery/" + n + ".py" for n in ("client", "index")}
-    required |= {"forgeflow/executor/" + n + ".py" for n in (
-        "__init__", "bootstrap", "daemon", "handlers", "main", "peer", "protocol")}
-    if not required <= files.keys():
-        raise RecoveryError("incomplete_source_manifest")
-    return provenance
-
-
-def checked_id(value):
-    if not isinstance(value, str) or not PLAN_ID.fullmatch(value):
-        raise RecoveryError("invalid_plan_id")
-    return value
-
-
 def _pending_plan(store):
     marker = store / "active-plan.json"
     if not marker.exists():
@@ -114,15 +83,6 @@ def _pending_plan(store):
     if status.exists() and read_json(status).get("execution_validated") is True:
         return None
     return plan_id
-
-
-def _retention_profile(value):
-    if value is not None:
-        from forgeflow.planning.retention import RETENTION_PROFILE
-
-        if value != RETENTION_PROFILE:
-            raise RecoveryError("invalid_retention_profile")
-    return value
 
 
 def _require_retention_sources(sources, profile):
@@ -142,7 +102,7 @@ def _refine(request, snapshot, blueprint, plan, bundle, profile, constraints=Non
 
 def prepare(connection, request, *, store=STORE, bundle=BUNDLE, contract=None, retention_profile=None):
     request = validate_request(request)
-    retention_profile = _retention_profile(retention_profile)
+    retention_profile = validate_retention_profile(retention_profile)
     if contract is not None:
         report = check_request(request, contract)
         if not report["ok"]:
@@ -182,7 +142,7 @@ def _persist_prepared(connection, request, snapshot, blueprint, plan, changes, b
                       sources, store, contract, product=None, product_constraints=None,
                       product_objectives=None, product_objective=None, retention_profile=None):
     _require_retention_sources(sources, retention_profile)
-    _check_retention_binding(retention_profile, plan)
+    verify_retention_binding(retention_profile, plan)
     guard = ScopeGuard(snapshot, request, changes, baseline["payload"]["workorders"], baseline)
     artifacts = dict(zip(ARTIFACTS, (
         request, snapshot, blueprint, plan, changes, baseline, guard.binding), strict=True))
@@ -334,7 +294,7 @@ def prepare_product(connection, request, *, run_id, owner_sha256, expected_revis
         raise RecoveryError("task_contract_mismatch")
     constraints = canonical_constraints(constraints, request)
     product_objectives = canonical_objectives(product_objectives)
-    retention_profile = _retention_profile(retention_profile)
+    retention_profile = validate_retention_profile(retention_profile)
     inputs = {"request": request, "policy_sha256": contract.digest(), "constraints": constraints}
     if retention_profile is not None:
         inputs["retention_profile"] = retention_profile
@@ -409,22 +369,6 @@ def authorize_product(*, run_id, owner_sha256, expected_revision, plan_id, inten
     )
 
 
-def _check_retention_binding(profile, plan):
-    _retention_profile(profile)
-    audit = plan.get("retention_refinement")
-    if (profile is None and audit is not None) or (
-        profile is not None and (not isinstance(audit, dict) or audit.get("profile") != profile)
-    ):
-        raise RecoveryError("retention_profile_binding_changed")
-    if profile is not None:
-        from forgeflow.planning.retention import validate_refinement_audit
-
-        try:
-            validate_refinement_audit(plan)
-        except (KeyError, TypeError, ValueError):
-            raise RecoveryError("retention_profile_binding_changed") from None
-
-
 def apply(
     connection,
     plan_id,
@@ -473,7 +417,7 @@ def apply(
             artifacts[name] for name in ARTIFACTS)
         constraints = load_constraints(directory, manifest, request)
         objective = bound_objective(manifest, plan)
-        _check_retention_binding(manifest.get("retention_profile"), plan)
+        verify_retention_binding(manifest.get("retention_profile"), plan)
         validate_projection(changes, request, snapshot, blueprint, plan,
                             product_constraints=constraints, product_objective=objective)
         load_cost_report(directory, manifest, inputs=(request, snapshot, blueprint, changes))

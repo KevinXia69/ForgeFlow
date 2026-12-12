@@ -59,7 +59,7 @@ def source(tmp_path):
     root.mkdir()
     for relative in checker.REQUIRED:
         write(root, relative, "" if relative.endswith((".py", ".tsx")) else "synthetic fixture\n")
-    for relative in ("scripts/check_distribution.py", "deploy/pandoc-reference.docx"):
+    for relative in ("scripts/check_distribution.py", "deploy/pandoc-reference.docx", "installer/drain.py"):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, target)
@@ -160,6 +160,7 @@ def test_three_bundles_include_only_committed_source_and_valid_hashes(source, tm
         assert files[prefix + "source/README.md"] == committed_readme
         assert not any(part in {".git", ".env", ".runtime"} for name in files for part in name.split("/"))
         manifest = json.loads(files[prefix + "release.json"])
+        assert files[prefix + "drain.py"] == files[prefix + "source/installer/drain.py"]
         assert set(manifest["files"]) == {name.removeprefix(prefix) for name in files
                                          if name != prefix + "release.json"}
         assert all(sha256(files[prefix + name]).hexdigest() == digest

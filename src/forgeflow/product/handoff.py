@@ -17,28 +17,26 @@ from forgeflow.investigation.event import trusted_event
 from forgeflow.planning.live import validate_request
 from forgeflow.recovery.storage import StorageError, atomic_json, digest, read_json, scope_lock
 
+from .case_bindings import (
+    HEX32,
+    HEX64,
+    IDENTIFIER,
+    REVIEW_PROFILE,
+    local_plan_binding_matches,
+    review_profile_fields_match,
+    valid_handoff_summary,
+)
 from .executor import ProductExecutionError
 
-IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
-HEX32 = re.compile(r"[a-f0-9]{32}")
-HEX64 = re.compile(r"[a-f0-9]{64}")
+valid_summary = valid_handoff_summary
+
 BINDING_FIELDS = {"owner", "generation", "source_case", "source_episode", "source_review_sha256",
                   "event", "request", "contract", "currency", "product_case_id"}
-SUMMARY_FIELDS = {"binding_sha256", "generation", "source_case", "source_episode", "source_review_sha256",
-                  "request_sha256", "policy_sha256", "task_id", "product_code", "sales_order_ids", "currency"}
 
 
 def require(condition, reason="product_handoff_binding_changed"):
     if not condition:
         raise ProductExecutionError(reason)
-
-
-REVIEW_PROFILE = "recovery-review-v1"
-
-
-def _valid_fields(value, fields):
-    return isinstance(value, dict) and (set(value) == fields or
-        (set(value) == fields | {"review_profile"} and value["review_profile"] == REVIEW_PROFILE))
 
 
 def validate_handoff(value, *, historical=False):
@@ -49,7 +47,7 @@ def validate_handoff(value, *, historical=False):
                 and set(subject) == {"purchase_order_id", "purchase_line_id", "product_id", "supplier_id"}
                 and all(type(v) is int and v > 0 for v in subject.values()), "invalid_product_handoff")
         fields = fields | {"confirmed_supply"}
-    require(_valid_fields(value, fields), "invalid_product_handoff")
+    require(review_profile_fields_match(value, fields), "invalid_product_handoff")
     value = copy.deepcopy(value)
     require(isinstance(value["owner"], str) and 0 < len(value["owner"]) <= 200,
             "invalid_product_handoff")
@@ -91,19 +89,6 @@ def handoff_summary(binding):
             "request_sha256": digest(binding["request"]), "policy_sha256": contract.digest(),
             "task_id": contract.task_id, "product_code": contract.product_code,
             "sales_order_ids": list(contract.sales_order_ids), "currency": binding["currency"]["currency"]}
-
-
-def valid_summary(value):
-    return (_valid_fields(value, SUMMARY_FIELDS)
-        and all(isinstance(value[key], str) and HEX64.fullmatch(value[key]) for key in (
-            "binding_sha256", "source_review_sha256", "request_sha256", "policy_sha256"))
-        and all(isinstance(value[key], str) and IDENTIFIER.fullmatch(value[key]) for key in (
-            "generation", "source_case", "source_episode", "task_id"))
-        and isinstance(value["product_code"], str) and 0 < len(value["product_code"]) <= 512
-        and isinstance(value["currency"], str) and re.fullmatch(r"[A-Z]{3}", value["currency"])
-        and isinstance(value["sales_order_ids"], list) and bool(value["sales_order_ids"])
-        and all(type(item) is int and item > 0 for item in value["sales_order_ids"])
-        and len(set(value["sales_order_ids"])) == len(value["sales_order_ids"]))
 
 
 @dataclass(frozen=True)
@@ -323,7 +308,6 @@ class HandoffProductExecutor:
 
     def can_execute_plan(self, case, plan):
         if case.get("_handoff") is not None:
-            from .local import LocalProductExecutor
             binding, _ = self.registry.binding(case, historical=True)
             if not check_request(binding["request"], contract_from_payload(binding["contract"]))["ok"]:
                 return False
@@ -341,7 +325,7 @@ class HandoffProductExecutor:
                             or po is not None and tokens != [f"existing:purchase.order:{po}"]):
                         return False
             return ((plan or {}).get("policy_sha256") == contract_from_payload(binding["contract"]).digest()
-                    and LocalProductExecutor.can_execute_plan(case, plan))
+                    and local_plan_binding_matches(case, plan))
         checker = getattr(self.legacy, "can_execute_plan", None)
         return checker(case, plan) if callable(checker) else self.legacy is not None
 

@@ -44,7 +44,7 @@ from forgeflow.budget import (
     system_clock,
 )
 from forgeflow.config import (
-    NebiusConfig,
+    NebiusConfig as NebiusConfig,
     load_config,
     resolve_execution_guidance,
     validate_execution_guidance,
@@ -55,6 +55,15 @@ from forgeflow.config import (
 )
 from forgeflow.contract import contract_from_payload
 from forgeflow.contract_guidance import resolve_contract_guidance
+from forgeflow.investigation.guidance import INVESTIGATION_HELP
+from forgeflow.pi_models import (
+    DEFAULT_MODEL_MAX_OUTPUT_TOKENS as DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
+    MODEL_CONTEXT_SAFETY_TOKENS as MODEL_CONTEXT_SAFETY_TOKENS,
+    MODEL_CONTEXT_WINDOW as MODEL_CONTEXT_WINDOW,
+    build_models_config,
+    resolve_max_output_tokens,
+    validate_max_output_tokens as validate_max_output_tokens,
+)
 from forgeflow.planning.bundle import PLANNER_HELP, PLANNER_ROOT, build_planner_bundle
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
@@ -72,12 +81,6 @@ PI_EXECUTABLE = (
     "/opt/forgeflow/node/bin/node",
     f"{PI_SOURCE}/packages/coding-agent/dist/cli.js",
 )
-MODEL_CONTEXT_WINDOW = 1_048_576
-# Nebius validates this ceiling against input + output context, not output alone.
-# Pinned Pi's buildBaseOptions subtracts estimated context and 4096 safety tokens
-# before emitting max_tokens. Evidence: build-inputs/nemotron-model-limits.json.
-DEFAULT_MODEL_MAX_OUTPUT_TOKENS = 32768
-MODEL_CONTEXT_SAFETY_TOKENS = 4096
 OUTPUT_POLICY_EXTENSION = "/opt/forgeflow/provider_default_output.js"
 OUTPUT_POLICY_SOURCE = Path(__file__).with_name("provider_default_output.js")
 BUDGET_EXTENSION_PATH = "/opt/forgeflow/budget_guard.mjs"
@@ -123,22 +126,6 @@ or required evidence is missing, report the clarification needed. Stop when a
 prepared plan is available and report its plan_id for review. This mode does not
 authorize ERP writes or execution; preparation is not ERP recovery or acceptance.
 """
-INVESTIGATION_HELP = """Use the investigation tools to read bounded business evidence,
-validate an evidence-backed draft, and prepare the validated request for review.
-In every episode, query global policy using kind=policy and arguments={} for
-anchor_date, margin and task_type; use its returned observation_id for those
-fields. Separately query each order's policy for authorization and budget_cap.
-Order-policy evidence cannot prove global policy, and deadlines or prices cannot
-supply policy values. These facts are queryable; do not ask the user for them.
-The fixed task authorization cannot be expanded or replaced. Add an order only
-with evidence of its identity, existing authorization and explicit budget. Use
-vendor_ref/offer_key for the canceled supply, never for a replacement; the solver
-chooses replacements. Use
-the structured feedback to investigate and revise; ask for clarification when
-business authority or necessary facts are missing. Stop with a prepared plan,
-a precise clarification, or a supported stop reason. Preparation does not execute
-ERP changes and does not establish external benchmark success.
-"""
 NATIVE_PLANNER_HELP = """Use the plan_recovery tool to compute a repair plan from live Odoo.
 Supply the actual task policies and live identifiers in its structured request.
 It is read-only: a solved plan still requires ERP execution and final readback.
@@ -165,73 +152,6 @@ def _load_upstream_pi() -> type:
 
 
 UpstreamPi = _load_upstream_pi()
-
-
-def validate_max_output_tokens(value: int) -> int:
-    """Validate the output ceiling; Pi reserves room for the current context."""
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= DEFAULT_MODEL_MAX_OUTPUT_TOKENS:
-        raise ValueError(
-            f"max_output_tokens must be an integer from 1 to {DEFAULT_MODEL_MAX_OUTPUT_TOKENS}."
-        )
-    return value
-
-
-def resolve_max_output_tokens(value: int | None) -> int:
-    """Default to the verified model ceiling, with Pi's per-request context clamp."""
-    return DEFAULT_MODEL_MAX_OUTPUT_TOKENS if value is None else validate_max_output_tokens(value)
-
-
-def build_models_config(
-    config: NebiusConfig,
-    model_id: str,
-    *,
-    max_output_tokens: int | None = None,
-    thinking_mode: str = "provider-default",
-) -> dict[str, Any]:
-    """Pi 0.85.1 configuration; the key remains an environment reference.
-
-    The verified model ceiling is reduced by pinned Pi for each request's input
-    context and safety reserve. The optional thinking override is separate from
-    the output budget and model capability declaration.
-    """
-    thinking_mode = validate_thinking_mode(thinking_mode)
-    if not model_id or any(character.isspace() for character in model_id):
-        raise ValueError("A nonempty Nebius model identifier is required.")
-    max_output_tokens = resolve_max_output_tokens(max_output_tokens)
-    result = {
-        "providers": {
-            "nebius": {
-                "api": "openai-completions",
-                "baseUrl": config.base_url,
-                "apiKey": "$NEBIUS_API_KEY",
-                "authHeader": True,
-                "compat": {
-                    "supportsStore": False,
-                    "supportsDeveloperRole": False,
-                    "supportsReasoningEffort": False,
-                    "supportsStrictMode": False,
-                    "maxTokensField": "max_tokens",
-                },
-                "models": [
-                    {
-                        "id": model_id,
-                        "name": "ForgeFlow DeepSeek V4.1 Flash",
-                        "input": ["text", "image"],
-                        "reasoning": True,
-                        "contextWindow": MODEL_CONTEXT_WINDOW,
-                        "samplingParams": {"temperature": 1.0, "top_p": 0.95},
-                    }
-                ],
-            }
-        }
-    }
-    if max_output_tokens is not None:
-        result["providers"]["nebius"]["models"][0]["maxTokens"] = max_output_tokens
-    if thinking_mode == "off":
-        result["providers"]["nebius"]["models"][0]["samplingParams"]["chat_template_kwargs"] = {
-            "enable_thinking": False,
-        }
-    return result
 
 
 def build_pi_command(
@@ -850,6 +770,21 @@ class PiNebius(UpstreamPi):
             if status != "completed":
                 await self._cleanup_budgeted(environment)
 
+    def _file_extensions(self):
+        """Local source, install path and isolation report key for each active Pi extension."""
+        yield TOOL_AUDIT_SOURCE, TOOL_AUDIT_EXTENSION, "tool_audit"
+        if self.max_output_tokens is None:
+            yield OUTPUT_POLICY_SOURCE, OUTPUT_POLICY_EXTENSION, "provider_default_extension"
+        if self.planner_profile in NATIVE_PLANNER_PROFILES:
+            yield NATIVE_PLANNER_SOURCE, NATIVE_PLANNER_EXTENSION, "native_planner_extension"
+        if self.planner_profile == "cp-sat-native-v2":
+            yield NATIVE_FEEDBACK_SOURCE, NATIVE_FEEDBACK_EXTENSION, "native_planner_feedback"
+        if self.planner_profile == "cp-sat-recovery-v1":
+            if self.recovery_mode == "investigation":
+                yield NATIVE_INVESTIGATION_SOURCE, NATIVE_INVESTIGATION_EXTENSION, "native_recovery"
+            else:
+                yield NATIVE_RECOVERY_SOURCE, NATIVE_RECOVERY_EXTENSION, "native_recovery"
+
     async def _install(self, environment: BaseEnvironment) -> None:
         _validate_pi_source(self.pi_source_dir)
         model_data = _validate_model_data(self.model_data_dir)
@@ -965,49 +900,10 @@ class PiNebius(UpstreamPi):
             command=(f"chown root:root {BUDGET_EXTENSION_PATH}; "
                      f"chmod 444 {BUDGET_EXTENSION_PATH}"),
         )
-        await environment.upload_file(TOOL_AUDIT_SOURCE, TOOL_AUDIT_EXTENSION)
-        await self.exec_as_root(
-            environment,
-            command=(f"chown root:root {TOOL_AUDIT_EXTENSION}; "
-                     f"chmod 444 {TOOL_AUDIT_EXTENSION}"),
-        )
-        if self.max_output_tokens is None:
-            await environment.upload_file(OUTPUT_POLICY_SOURCE, OUTPUT_POLICY_EXTENSION)
+        for source, destination, _ in self._file_extensions():
+            await environment.upload_file(source, destination)
             await self.exec_as_root(
-                environment,
-                command=(
-                    f"chown root:root {OUTPUT_POLICY_EXTENSION}; "
-                    f"chmod 444 {OUTPUT_POLICY_EXTENSION}"
-                ),
-            )
-        if self.planner_profile in NATIVE_PLANNER_PROFILES:
-            await environment.upload_file(NATIVE_PLANNER_SOURCE, NATIVE_PLANNER_EXTENSION)
-            await self.exec_as_root(
-                environment,
-                command=(
-                    f"chown root:root {NATIVE_PLANNER_EXTENSION}; "
-                    f"chmod 444 {NATIVE_PLANNER_EXTENSION}"
-                ),
-            )
-        if self.planner_profile == "cp-sat-native-v2":
-            await environment.upload_file(NATIVE_FEEDBACK_SOURCE, NATIVE_FEEDBACK_EXTENSION)
-            await self.exec_as_root(
-                environment,
-                command=(
-                    f"chown root:root {NATIVE_FEEDBACK_EXTENSION}; "
-                    f"chmod 444 {NATIVE_FEEDBACK_EXTENSION}"
-                ),
-            )
-        if self.planner_profile == "cp-sat-recovery-v1":
-            source, extension = (
-                (NATIVE_INVESTIGATION_SOURCE, NATIVE_INVESTIGATION_EXTENSION)
-                if self.recovery_mode == "investigation"
-                else (NATIVE_RECOVERY_SOURCE, NATIVE_RECOVERY_EXTENSION)
-            )
-            await environment.upload_file(source, extension)
-            await self.exec_as_root(
-                environment,
-                command=(f"chown root:root {extension}; chmod 444 {extension}"),
+                environment, command=f"chown root:root {destination}; chmod 444 {destination}",
             )
         if self.planner_profile != "none":
             with tempfile.TemporaryDirectory(prefix="forgeflow-planner-") as directory:
@@ -1125,11 +1021,19 @@ class PiNebius(UpstreamPi):
         Network policy and access to Odoo/PostgreSQL require separate live
         probes; these file permissions do not establish those boundaries.
         """
+        extensions = [(BUDGET_EXTENSION_PATH, "budget_guard",
+                       hashlib.sha256(PI_BUDGET_EXTENSION.encode()).hexdigest())]
+        extensions.extend((destination, key, hashlib.sha256(source.read_bytes()).hexdigest())
+                          for source, destination, key in self._file_extensions())
+        planner_paths = ([PLANNER_ROOT, f"{PLANNER_ROOT}/plan.py", "/opt/forgeflow/planner-env",
+                          "/opt/forgeflow/planner-env/bin/python"] if self.planner_profile != "none" else [])
         permission_check = """
+import hashlib
 import json
 import os
 import pathlib
 import pwd
+import sys
 
 def root_owned_read_only(path):
     candidate = pathlib.Path(path)
@@ -1170,6 +1074,13 @@ checks = {
         unreadable_or_absent('/logs/verifier')
         and not os.access('/logs/verifier', os.W_OK),
 }
+for path, key, expected_hash in json.loads(sys.argv[1]):
+    checks[key + '_read_only'] = root_owned_read_only(path)
+    checks[key + '_hash_matches'] = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() == expected_hash
+planner_paths = json.loads(sys.argv[2])
+if planner_paths:
+    checks['planner_root_owned_read_only'] = all(map(root_owned_read_only, planner_paths))
+
 def path_diag(path):
     try:
         st = os.lstat(path)
@@ -1191,85 +1102,11 @@ pathlib.Path('/home/forgeflow/logs/isolation.json').write_text(text)
 print(text)
 raise SystemExit(0 if all(checks.values()) else 1)
 """
-        budget_hash = hashlib.sha256(PI_BUDGET_EXTENSION.encode()).hexdigest()
-        audit_hash = hashlib.sha256(TOOL_AUDIT_SOURCE.read_bytes()).hexdigest()
-        permission_check = permission_check.replace(
-            "result = {",
-            "import hashlib\n"
-            f"budget_extension = pathlib.Path({BUDGET_EXTENSION_PATH!r})\n"
-            "checks['budget_guard_read_only'] = root_owned_read_only(budget_extension)\n"
-            "checks['budget_guard_hash_matches'] = "
-            f"hashlib.sha256(budget_extension.read_bytes()).hexdigest() == {budget_hash!r}\n"
-            f"audit_extension = pathlib.Path({TOOL_AUDIT_EXTENSION!r})\n"
-            "checks['tool_audit_read_only'] = root_owned_read_only(audit_extension)\n"
-            "checks['tool_audit_hash_matches'] = "
-            f"hashlib.sha256(audit_extension.read_bytes()).hexdigest() == {audit_hash!r}\n"
-            "result = {",
-        )
-        if self.max_output_tokens is None:
-            extension_hash = hashlib.sha256(OUTPUT_POLICY_SOURCE.read_bytes()).hexdigest()
-            permission_check = permission_check.replace(
-                "result = {",
-                "import hashlib\n"
-                f"extension = pathlib.Path({OUTPUT_POLICY_EXTENSION!r})\n"
-                "checks['provider_default_extension_read_only'] = "
-                "root_owned_read_only(extension)\n"
-                "checks['provider_default_extension_hash_matches'] = "
-                f"hashlib.sha256(extension.read_bytes()).hexdigest() == {extension_hash!r}\n"
-                "result = {",
-            )
-        if self.planner_profile in NATIVE_PLANNER_PROFILES:
-            extension_hash = hashlib.sha256(NATIVE_PLANNER_SOURCE.read_bytes()).hexdigest()
-            permission_check = permission_check.replace(
-                "result = {",
-                "import hashlib\n"
-                f"native_extension = pathlib.Path({NATIVE_PLANNER_EXTENSION!r})\n"
-                "checks['native_planner_extension_read_only'] = "
-                "root_owned_read_only(native_extension)\n"
-                "checks['native_planner_extension_hash_matches'] = "
-                f"hashlib.sha256(native_extension.read_bytes()).hexdigest() == {extension_hash!r}\n"
-                "result = {",
-            )
-        if self.planner_profile == "cp-sat-native-v2":
-            feedback_hash = hashlib.sha256(NATIVE_FEEDBACK_SOURCE.read_bytes()).hexdigest()
-            permission_check = permission_check.replace(
-                "result = {",
-                "import hashlib\n"
-                f"feedback_extension = pathlib.Path({NATIVE_FEEDBACK_EXTENSION!r})\n"
-                "checks['native_planner_feedback_read_only'] = "
-                "root_owned_read_only(feedback_extension)\n"
-                "checks['native_planner_feedback_hash_matches'] = "
-                f"hashlib.sha256(feedback_extension.read_bytes()).hexdigest() == {feedback_hash!r}\n"
-                "result = {",
-            )
-        if self.planner_profile == "cp-sat-recovery-v1":
-            source, extension = (
-                (NATIVE_INVESTIGATION_SOURCE, NATIVE_INVESTIGATION_EXTENSION)
-                if self.recovery_mode == "investigation"
-                else (NATIVE_RECOVERY_SOURCE, NATIVE_RECOVERY_EXTENSION)
-            )
-            recovery_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-            permission_check = permission_check.replace(
-                "result = {",
-                "import hashlib\n"
-                f"recovery_extension = pathlib.Path({extension!r})\n"
-                "checks['native_recovery_read_only'] = root_owned_read_only(recovery_extension)\n"
-                "checks['native_recovery_hash_matches'] = "
-                f"hashlib.sha256(recovery_extension.read_bytes()).hexdigest() == {recovery_hash!r}\n"
-                "result = {",
-            )
-        if self.planner_profile != "none":
-            permission_check = permission_check.replace(
-                "result = {",
-                "checks['planner_root_owned_read_only'] = all(map(root_owned_read_only, ["
-                f"{PLANNER_ROOT!r}, {PLANNER_ROOT + '/plan.py'!r}, "
-                "'/opt/forgeflow/planner-env', '/opt/forgeflow/planner-env/bin/python']))\n"
-                "result = {",
-            )
         with environment.with_default_user(AGENT_USER):
             return await self.exec_as_agent(
                 environment,
-                command=shlex.join(["python3", "-c", permission_check]),
+                command=shlex.join(["python3", "-c", permission_check,
+                                    json.dumps(extensions), json.dumps(planner_paths)]),
                 cwd="/workspace",
             )
 

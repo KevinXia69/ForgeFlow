@@ -29,7 +29,7 @@ try {
  await page.route('**/api/**', async route=>{
   const path=new URL(route.request().url()).pathname;
   const reply=(json,status=200)=>route.fulfill({json,status});
-  if(path==='/api/auth/session' && route.request().method()==='POST'){ signedIn=true;return reply({ok:true}); }
+  if(path==='/api/auth/guest' && route.request().method()==='POST'){ signedIn=true;return reply({scope_id:'public-reviewer',display_name:'Reviewer public',deployment:'review',guest:true}); }
   if(path==='/api/auth/me')return signedIn?reply({scope_id:'public-reviewer',display_name:'Reviewer public',deployment:'review'}):reply({detail:'unauthorized'},401);
   if(path==='/api/config')return reply({deployment:'review',runner_enabled:false});
   if(path==='/api/capabilities')return reply({case_read:true,case_qa:true,case_create:false,case_prepare:false,case_approve:false,environment:{execution:'unavailable',ready:false}});
@@ -50,10 +50,8 @@ try {
   return reply({detail:'not_found'},404);
  });
  await page.goto('http://127.0.0.1:4178/app/');
- await page.locator('#invite-code').waitFor(); await visibleEnglish(page,'login');
- assert(await page.locator('#language-select').count()===0,'public language selector exposed');
- await page.locator('#invite-code').fill('mock-invite');await page.getByRole('button',{name:'Enter workbench',exact:true}).click();
  await page.locator('[data-home-view]').waitFor();await visibleEnglish(page,'home');
+ assert(await page.locator('#invite-code,#account-email,#language-select').count()===0,'public entry displayed a login form');
  assert(await page.locator('[data-home-view] .chat-preset.is-rich').count()===4,'start page feature cards missing');
  const examples=await page.locator('[data-home-view] [data-judge-example]').evaluateAll(elements=>elements.map(element=>element.getAttribute('data-judge-example')).sort());
  assert(JSON.stringify(examples)===JSON.stringify(['impact','policy','specification']),'start page examples missing or duplicated');

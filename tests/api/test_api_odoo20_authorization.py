@@ -1,6 +1,7 @@
 """ERP rules and plan endpoints authorize before reading facts or writing ERP."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -10,8 +11,10 @@ from forgeflow.superagent.identity import Role, TenantContext
 
 @pytest.fixture
 def erp_access(monkeypatch):
+    from forgeflow.control import bindings, store
     from forgeflow.integrations import odoo20
-    from forgeflow.superagent import bindings, execution, store, tasks
+    from forgeflow.superagent import bindings as agent_bindings
+    from forgeflow.superagent import execution, tasks
 
     state = SimpleNamespace(
         role=Role.APPROVER, bound=True, actor=7, companies=(1,), calls=[], writes=[],
@@ -28,8 +31,8 @@ def erp_access(monkeypatch):
             for plan, company, tenant in [
                 (42, 1, "actual-tenant:company:1"), (43, 2, "actual-tenant:company:2"),
                 (44, 1, "other-tenant:company:1"), (46, 1, "actual-tenant:company:2")]],
-        "purchase.order": [{"id": 1, "company_id": [1, "Allowed"]},
-                           {"id": 2, "company_id": [2, "Other"]}],
+        "purchase.order": [{"id": 1, "state": "cancel", "company_id": [1, "Allowed"]},
+                           {"id": 2, "state": "cancel", "company_id": [2, "Other"]}],
     }
 
     class Adapter:
@@ -101,8 +104,7 @@ def erp_access(monkeypatch):
         assert tenant_id == "actual-tenant"
         if plan_id == 45:
             return None
-        return SimpleNamespace(ticket_id="tenant-task", attention_state=state.attention_state,
-                               attention_id="attention", need_type="approval")
+        return tasks.PlanTask(plan_id, "tenant-task", "attention", state.attention_state, "approval")
 
     def answered(_store, ctx, *, plan_id):
         assert ctx.tenant_id == "actual-tenant"
@@ -115,8 +117,9 @@ def erp_access(monkeypatch):
         monkeypatch.setenv(f"FORGEFLOW_ODOO20_{name}", "synthetic")
     monkeypatch.setenv("FORGEFLOW_CONTROL_DATABASE_URL", "synthetic")
     monkeypatch.setenv("FORGEFLOW_CONTROL_TENANT_ID", "unrelated-default")
-    monkeypatch.setattr(store, "ControlStore", lambda url: SimpleNamespace(migrate=lambda: None, close=close))
-    monkeypatch.setattr(bindings, "principal_context", principal_context)
+    monkeypatch.setattr(store, "ControlStore", lambda url: SimpleNamespace(
+        migrate=lambda: None, close=close, ticket_command=lambda *args: nullcontext()))
+    monkeypatch.setattr(agent_bindings, "principal_context", principal_context)
     monkeypatch.setattr(bindings, "odoo_user_id_for", actor)
     monkeypatch.setattr(odoo20, "Odoo20Adapter", lambda config: Adapter())
     monkeypatch.setattr(odoo20, "Odoo20BusinessService", Service)
@@ -240,6 +243,40 @@ def test_observer_can_read_in_scope_plan(client, settings, erp_access):
     assert erp_access.writes == []
 
 
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, "commitment"), ({"replacement_goal": "receipt"}, "receipt"),
+    ({"replacement_goal": "invalid"}, None),
+])
+def test_prepare_selects_a_supported_goal_before_erp_write(
+        client, settings, erp_access, monkeypatch, options, expected):
+    from forgeflow.superagent import plan_effects, sources
+
+    erp_access.role = Role.PLANNER
+    seen = []
+
+    def admit(engine, ctx, *, order, reason, replacement_goal, adapter):
+        assert order["id"] == 1 and ctx.tenant_id == "actual-tenant"
+        assert reason == "cancelled" and adapter.company == 1
+        return SimpleNamespace(ticket_id="shared-case")
+
+    def prepare(store, ctx, service, *, ticket_id, order_id, replacement_goal, name):
+        assert ticket_id == "shared-case"
+        seen.append((order_id, ctx.tenant_id, replacement_goal, service.adapter.company))
+        raise plan_effects.ReplacementPreparationError("replacement_shortfall", "No offer")
+
+    monkeypatch.setattr(sources, "admit_purchase_cancellation", admit)
+    monkeypatch.setattr(plan_effects, "prepare_ticket_replacement", prepare)
+    response = client.post("/api/odoo20/plans", headers=_auth(client, settings),
+                           json={"purchase_order_id": 1, "reason": "cancelled", **options})
+    if expected is None:
+        assert response.status_code == 422
+        assert seen == []
+    else:
+        assert response.status_code == 409
+        assert response.json()["detail"] == "replacement_shortfall"
+        assert seen == [(1, "actual-tenant", expected, 1)]
+
+
 def test_prepare_rejects_other_company_before_creating_metadata(client, settings, erp_access):
     erp_access.role = Role.PLANNER
     response = client.post("/api/odoo20/plans", json={"purchase_order_id": 2, "reason": "synthetic"},
@@ -310,3 +347,50 @@ def test_native_approval_rejections_keep_actionable_safe_reason(
     assert response.status_code == status
     assert response.json()["detail"] == code
     assert erp_access.writes == []
+
+
+def test_direct_apply_projects_only_operation_and_check_receipts(client, settings, erp_access, monkeypatch):
+    from forgeflow.integrations.odoo20.executor import PlanExecutionResult
+    from forgeflow.superagent import execution
+
+    def apply(store, ctx, business, *, task):
+        assert (ctx.tenant_id, task.plan_id, task.ticket_id) == ("actual-tenant", 42, "tenant-task")
+        assert business.adapter.company == 1
+        result = PlanExecutionResult(42, "executed", ({"action_id": "A", "state": "executed",
+                                                        "internal_receipt": "internal"},))
+        return result, SimpleNamespace(status="verified",
+                                       checks=[SimpleNamespace(code="quantity", status="passed")])
+
+    monkeypatch.setattr(execution, "apply_plan_now", apply)
+    response = _request(client, _auth(client, settings), "apply")
+    assert response.status_code == 200
+    assert response.json() == {
+        "plan_id": 42, "ticket_id": "tenant-task", "state": "succeeded",
+        "applied_state": "executed", "operations": [{"action_id": "A", "state": "executed"}],
+        "verification": "verified", "checks": [{"code": "quantity", "status": "passed"}],
+    }
+    assert erp_access.closes == 1
+
+
+@pytest.mark.parametrize("error,status,detail", [
+    (LookupError("attention_missing"), 404, "attention_missing"),
+    (LookupError("plan_task_missing"), 404, "plan_task_missing"),
+    (ValueError("attention_not_reconcilable"), 409, "attention_not_reconcilable"),
+    (ValueError("attention_not_open"), 409, "attention_not_open"),
+    (ValueError("attention_plan_mismatch"), 409, "attention_plan_mismatch"),
+    (RuntimeError("internal read error"), 503, "odoo20_unavailable"),
+])
+def test_reconcile_maps_domain_decision_and_closes_store(
+        client, settings, erp_access, monkeypatch, error, status, detail):
+    from forgeflow.superagent import execution
+
+    def reconcile(store, ctx, business, *, plan_id, idempotency_key, attention_id):
+        assert (ctx.tenant_id, business.adapter.company) == ("actual-tenant", 1)
+        assert (plan_id, idempotency_key, attention_id) == (42, "operation-A", "attention")
+        raise error
+
+    monkeypatch.setattr(execution, "reconcile_execution", reconcile)
+    response = client.post("/api/odoo20/plans/42/reconcile", headers=_auth(client, settings),
+                           json={"idempotency_key": " operation-A ", "attention_id": "attention"})
+    assert (response.status_code, response.json()) == (status, {"detail": detail})
+    assert erp_access.closes == 1

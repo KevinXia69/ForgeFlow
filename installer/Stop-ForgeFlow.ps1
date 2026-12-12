@@ -8,24 +8,22 @@ if ($endpoint -notmatch '^(unix|npipe)://') { throw 'Refusing to stop containers
 & docker compose version *> $null
 $script:ComposePlugin = ($LASTEXITCODE -eq 0)
 if (-not $script:ComposePlugin -and -not (Get-Command docker-compose -ErrorAction SilentlyContinue)) { throw 'Docker Compose v2 is required.' }
-function Invoke-Compose([string[]]$Arguments, [switch]$AllowFailure) {
-    $common = @('-p','forgeflow-local','-f','compose.yaml')
-    if ($script:ComposePlugin) { $output = & docker compose @common @Arguments }
-    else { $output = & docker-compose @common @Arguments }
-    if ($LASTEXITCODE -ne 0 -and -not $AllowFailure) { throw 'Safe stop failed. No data was deleted.' }
-    return $output
+$script:ComposeBase = 'compose.yaml'
+if (-not (Test-Path 'compose.yaml') -and (Test-Path '../deploy/workbench/compose.yaml')) { $script:ComposeBase = '../deploy/workbench/compose.yaml' }
+function Invoke-Compose([string[]]$Arguments, [string]$InputFile) {
+    $common = @('-p','forgeflow-local','-f',$script:ComposeBase)
+    $engine = 'docker-compose'
+    if ($script:ComposePlugin) { $engine = 'docker'; $common = @('compose') + $common }
+    if ($InputFile) { (Get-Content -Raw -LiteralPath $InputFile) | & $engine @common @Arguments }
+    else { & $engine @common @Arguments }
+    if ($LASTEXITCODE -ne 0) { throw 'Safe stop failed. No data was deleted.' }
 }
 $running = Invoke-Compose @('ps','--status','running','--services')
 if ($running -contains 'api') { Invoke-Compose @('stop','-t','-1','api') | Out-Host }
 if ($running -contains 'supervisor') {
-    Invoke-Compose @('exec','-T','supervisor','python','-m','forgeflow.local_workbench.runtime','quiesce') | Out-Host
-    $idle = $false
-    for ($attempt = 0; $attempt -lt 150; $attempt++) {
-        Invoke-Compose -Arguments @('exec','-T','supervisor','python','-m','forgeflow.local_workbench.runtime','doctor','--require-idle') -AllowFailure | Out-Host
-        if ($LASTEXITCODE -eq 0) { $idle = $true; break }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $idle) { throw 'Background work remains active. Admission is paused; workers were left running to finish. Retry later.' }
+    # Only the drain helper may report success. Empty or truncated stdin must fail closed.
+    # Let Python decode source bytes, including Windows PowerShell's UTF-8 BOM.
+    Invoke-Compose -Arguments @('exec','-T','supervisor','python','-c','import sys; exec(sys.stdin.buffer.read()); sys.exit(1)') -InputFile 'drain.py' | Out-Host
 }
 Invoke-Compose @('stop','-t','-1') | Out-Host
 Write-Host 'ForgeFlow stopped. Configuration, databases, documents and local volumes are preserved.'

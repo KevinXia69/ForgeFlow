@@ -7,6 +7,7 @@ acceptance; the Compose integration suite owns that separate contract.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import runpy
 import uuid
@@ -20,6 +21,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from forgeflow.local_workbench import bootstrap as module
+from forgeflow.local_workbench.config import atomic_write, load_config
 from forgeflow.superagent.store import ControlStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,22 +49,34 @@ def store():
         admin.close()
 
 
+def _load_legacy_config(value):
+    # Pre-upgrade installations derive the existing principal from their invite
+    # when the runtime configuration is loaded, before bootstrap is called.
+    path = Path(value["env"]["FORGEFLOW_APPROVALS_ROOT"]) / "runtime.json"
+    atomic_write(path, json.dumps(value).encode())
+    return load_config(path)
+
+
 @pytest.fixture
 def config(tmp_path):
-    return {"schema_version": 1, "installation_id": str(uuid.uuid4()),
-            "operator": {"login": "local", "password": "synthetic-password", "display_name": "Local"},
-            "env": {"FORGEFLOW_CONTROL_DATABASE_URL": DATABASE_URL,
-                    "FORGEFLOW_CONTROL_TENANT_ID": "forgeflow-local",
-                    "FORGEFLOW_SOURCE_PRINCIPAL": "local-source",
-                    "FORGEFLOW_APPROVALS_ROOT": str(tmp_path),
-                    "FORGEFLOW_ODOO20_LOGIN": "local",
-                    "FORGEFLOW_SESSION_SECRET": "synthetic-session-secret-32-characters",
-                    "FORGEFLOW_INVITE_CODES": "synthetic-invite-code-1234",
-                    "FORGEFLOW_DEPLOYMENT": "local", "FORGEFLOW_SECURE_COOKIE": "false",
-                    "QDRANT_URL": "https://qdrant.invalid", "QDRANT_API_KEY": "synthetic",
-                    "EMBEDDING_API_URL": "https://embedding.invalid", "EMBEDDING_MODEL_ID": "synthetic",
-                    "RERANKER_API_URL": "https://rerank.invalid", "RERANKER_MODEL_ID": "synthetic",
-                    "SEMANTIC_API_KEY": "synthetic"}}
+    return _load_legacy_config({
+        "schema_version": 1, "installation_id": str(uuid.uuid4()),
+        "operator": {"login": "local", "password": "synthetic-password", "display_name": "Local"},
+        "env": {"FORGEFLOW_CONTROL_DATABASE_URL": DATABASE_URL,
+                "FORGEFLOW_CONTROL_TENANT_ID": "forgeflow-local",
+                "FORGEFLOW_SOURCE_PRINCIPAL": "local-source",
+                "FORGEFLOW_APPROVALS_ROOT": str(tmp_path),
+                "FORGEFLOW_ODOO20_LOGIN": "local",
+                "FORGEFLOW_ODOO20_PASSWORD": "synthetic-password",
+                "FORGEFLOW_LOCAL_ODOO_DB_PASSWORD": "synthetic-password",
+                "FORGEFLOW_SESSION_SECRET": "synthetic-session-secret-32-characters",
+                "FORGEFLOW_INVITE_CODES": "synthetic-invite-code-1234",
+                "FORGEFLOW_DEPLOYMENT": "local", "FORGEFLOW_SECURE_COOKIE": "false",
+                "QDRANT_URL": "https://qdrant.invalid", "QDRANT_API_KEY": "synthetic",
+                "EMBEDDING_API_URL": "https://embedding.invalid", "EMBEDDING_MODEL_ID": "synthetic",
+                "RERANKER_API_URL": "https://rerank.invalid", "RERANKER_MODEL_ID": "synthetic",
+                "SEMANTIC_API_KEY": "synthetic"}
+    })
 
 
 @pytest.fixture
@@ -81,7 +95,7 @@ def test_fresh_database_binds_operator_and_defaults_to_no_polling(store, config,
     result = run(store, config, adapter)
     assert result["ok"] and result["migrations_applied"] > 20
     row = store.connection.execute("SELECT * FROM control_odoo_bindings").fetchone()
-    assert row["principal_id"] == module._principal(config)
+    assert row["principal_id"] == config["env"]["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"]
     assert row["tenant_id"] == "forgeflow-local" and row["odoo_user_id"] == 7
     assert row["role"] == "admin"
     assert store.connection.execute("SELECT enabled FROM control_source_subscriptions").fetchone()["enabled"] is False
@@ -95,7 +109,7 @@ def test_repeat_preserves_role_subscription_and_does_not_reindex(store, config, 
     with store.transaction() as cursor:
         cursor.execute("UPDATE control_odoo_bindings SET role='observer'")
         cursor.execute("UPDATE control_principals SET role='observer' WHERE id=%s",
-                       (module._principal(config),))
+                       (config["env"]["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"],))
         cursor.execute("UPDATE control_source_subscriptions SET enabled=true,interval_seconds=300")
         cursor.execute("UPDATE control_tenants SET policy_version=4")
     second = run(store, config, adapter, install=lambda *_a, **_k: pytest.fail("repeat provider call"))
@@ -113,7 +127,9 @@ def test_changed_installation_or_identity_never_adopts_existing_authority(store,
     if change == "installation":
         other["installation_id"] = str(uuid.uuid4())
     elif change == "invite":
+        del other["env"]["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"]
         other["env"]["FORGEFLOW_INVITE_CODES"] = "another-invite-code-1234"
+        other = _load_legacy_config(other)
     elif change == "actor":
         adapter._authenticate = lambda: 9
     else:

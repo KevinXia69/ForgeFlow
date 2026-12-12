@@ -95,7 +95,7 @@ def activate_bundle(record: dict, sandbox: Path, selected: object) -> Path:
     bindings. Root config is the explicit authorization; no business approval or
     execution journal is consumed or changed here.
     """
-    from forgeflow.recovery.service import verify_sources
+    from forgeflow.recovery.artifacts import verify_sources
 
     bundle = configured_bundle(selected)
     historical = sandbox / "planner"

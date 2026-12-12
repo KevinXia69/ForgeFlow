@@ -97,15 +97,6 @@ h1, h2 { font-family: var(--font-serif); font-weight: 500; letter-spacing: -0.01
 }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: #22a06b; display: inline-block; }
 
-.login-wrap { flex: 1; display: grid; place-items: center; padding: 32px 24px; }
-.login-card { width: min(460px, 100%); border: 1px solid var(--line); border-radius: 16px; padding: 32px; }
-.login-card h1 { font-size: 30px; margin-bottom: 8px; }
-.login-card form { display: flex; flex-direction: column; gap: 8px; margin-top: 24px; }
-.login-card label { font-size: 12.5px; color: var(--muted); }
-.login-card input {
-  border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; font-size: 14px;
-}
-.login-card button { margin-top: 8px; }
 .muted { color: var(--muted); font-size: 13px; line-height: 1.6; }
 .small { font-size: 12px; }
 

@@ -7,6 +7,7 @@ import pytest
 
 from forgeflow.superagent import (
     InvestigationToolBox,
+    MandateDenied,
     ModelReply,
     ToolLoopWorker,
     WorkerCancelled,
@@ -168,6 +169,17 @@ def test_scope_is_derived_from_the_request_object() -> None:
     assert _scope_for(_request(object_ref=None)).scope_mode == ObjectScope.all_objects().scope_mode
 
 
+def test_explicit_scope_survives_resume_and_intersects_with_the_target() -> None:
+    granted = ObjectScope.of({"purchase.order:7", "purchase.order:8"})
+    assert _scope_for(_request(object_scope=granted, object_ref=None)) == granted
+    assert _scope_for(_request(object_scope=granted)) == ObjectScope.of({"purchase.order:7"})
+    assert _scope_for(_request(object_scope=granted, object_ref="purchase.order:9")) == (
+        ObjectScope.none())
+    for target in (None, "purchase.order:7"):
+        assert _scope_for(_request(object_scope=ObjectScope.none(), object_ref=target)) == (
+            ObjectScope.none())
+
+
 def test_dsh_worker_is_explicitly_a_summariser_not_an_investigator() -> None:
     from forgeflow.superagent import DshWorker
 
@@ -186,6 +198,61 @@ class _Quotas:
     def consume(self, tenant, kind, amount):
         self.calls.append((tenant, kind, amount))
         return {"allowed": self.allowed}
+
+
+@pytest.mark.parametrize("stop_at,turns,tools", [(1, 0, 0), (2, 1, 0), (3, 1, 1)])
+def test_request_cancellation_stops_before_each_model_turn_and_tool(
+        stop_at, turns, tools) -> None:
+    calls = []
+    checks = iter(range(1, stop_at + 1))
+    box = InvestigationToolBox(lambda action, payload: calls.append(action) or {})
+    runner = ScriptedRunner(['{"action":"tool","tool":"investigation_query","arguments":{}}'])
+    quotas = _Quotas(allowed=True)
+    worker = ToolLoopWorker("pi", {"assess"}, runner=runner, tools=box,
+                            quotas=quotas, should_stop=lambda: False)
+    with pytest.raises(WorkerCancelled):
+        worker.run(_request(should_stop=lambda: next(checks) == stop_at))
+    assert len(runner.prompts) == turns
+    assert len(calls) == len(quotas.calls) == tools
+
+
+def test_request_authorization_is_rechecked_before_spending_quota_and_dispatch() -> None:
+    checks = []
+    calls = []
+
+    def authorize(tool):
+        checks.append(tool)
+        if len(checks) == 2:
+            raise MandateDenied("mandate_expired")
+
+    box = InvestigationToolBox(lambda action, payload: calls.append(action) or {})
+    runner = ScriptedRunner(['{"action":"tool","tool":"investigation_query","arguments":{}}'] * 2)
+    quotas = _Quotas(allowed=True)
+    worker = ToolLoopWorker("pi", {"assess"}, runner=runner, tools=box, quotas=quotas)
+    with pytest.raises(MandateDenied, match="mandate_expired"):
+        worker.run(_request(authorize_tool=authorize))
+    assert checks == ["investigation_query", "investigation_query"]
+    assert calls == ["query"]
+    assert quotas.calls == [("tenant-a", "tool_calls", 1)]
+
+
+def test_local_tool_restrictions_apply_before_untrusted_toolbox_is_called() -> None:
+    class Box:
+        names = frozenset({"knowledge_search", "web_search"})
+
+        def call(self, tool, arguments, *, scope):
+            assert tool == "knowledge_search"
+            assert scope.knowledge_scopes == frozenset({"project"})
+            return {}
+
+    runner = ScriptedRunner(['{"action":"tool","tool":"knowledge_search","arguments":{}}',
+                             '{"action":"tool","tool":"web_search","arguments":{}}'])
+    checks = []
+    worker = ToolLoopWorker("pi", {"assess"}, runner=runner, tools=Box())
+    result = worker.run(_request(tools=("knowledge_search",), authorize_tool=checks.append,
+                                 knowledge_scopes=frozenset({"project"})))
+    assert checks == ["knowledge_search"]
+    assert result.summary == "tool_denied:tool_not_permitted:web_search"
 
 
 def test_an_exhausted_tool_quota_stops_before_the_tool_runs() -> None:

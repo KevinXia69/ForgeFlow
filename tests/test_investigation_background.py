@@ -19,7 +19,7 @@ from test_investigation_api import (
 from forgeflow.api.app import create_app
 from forgeflow.api.auth import verify_cookie
 from forgeflow.investigation.cases import CaseError
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.recovery.storage import atomic_json, read_json
 
 

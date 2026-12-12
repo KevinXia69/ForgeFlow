@@ -24,22 +24,19 @@ import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 
-from forgeflow.approval import APPROVER, NONCE, SHA256, Approval, ApprovalError
+from forgeflow.approval import APPROVAL_FIELDS, APPROVER, NONCE, SHA256, Approval, ApprovalError
 from forgeflow.contract import contract_from_payload
 from forgeflow.executor.protocol import ProtocolError, classify
 from forgeflow.planning.live import LiveInputError
 from forgeflow.planning.objectives import ProductObjectiveError
 from forgeflow.planning.tool import SolverFailure
 from forgeflow.recovery import service
+from forgeflow.recovery.artifacts import validate_retention_profile
 from forgeflow.recovery.change_set import CHANGE_SET_REASONS, ChangeSetError
 from forgeflow.recovery.journal import ExecutionStopped
 from forgeflow.recovery.product_constraints import ConstraintError
 from forgeflow.recovery.storage import read_json
 
-APPROVAL_FIELDS = (
-    "nonce", "run_id", "plan_id", "policy_sha256", "snapshot_sha256",
-    "approver", "issued_at_utc", "expires_at_utc",
-)
 MAX_POLICY_BYTES = 64 * 1024
 ARTIFACT_CHUNK_BYTES = 32 * 1024
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
@@ -75,7 +72,7 @@ class RecoveryHandlers:
         self.require_grant = require_grant
         self.policy_file = Path(policy_file) if policy_file is not None else self.store.parent / "policy.json"
         self.product_verifier = product_verifier
-        self.retention_profile = service._retention_profile(retention_profile)
+        self.retention_profile = validate_retention_profile(retention_profile)
         self.investigation_mode = investigation_mode
         self.investigation_event = investigation_event
         self._investigator = None

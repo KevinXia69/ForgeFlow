@@ -13,7 +13,7 @@ from forgeflow.api.app import create_app
 from forgeflow.api.settings import Settings
 from forgeflow.investigation.cases import CaseError
 from forgeflow.investigation.fixtures import FixtureConnection, development_cases
-from forgeflow.investigation.review_session import ReviewSession, event_from_text
+from forgeflow.product.review_session import ReviewSession, event_from_text
 from forgeflow.investigation.rules import run_rules
 from forgeflow.investigation.sources import OdooSource
 from forgeflow.recovery.storage import atomic_json, read_json
@@ -417,7 +417,7 @@ def test_expiry_after_admission_blocks_handoff_even_when_the_investigator_finish
     # Use a day transition in the host's injected test clock, independent of system time.
     from datetime import UTC, datetime
 
-    from forgeflow.investigation import review_session
+    from forgeflow.product import review_session
 
     class Clock(datetime):
         day = 1
@@ -491,7 +491,7 @@ def retry(session, previous, op):
 def test_preflight_retry_replays_the_original_bound_turn_with_shared_budget(
     tmp_path, real_bundle, monkeypatch, kind
 ):
-    from forgeflow.investigation import review_session
+    from forgeflow.product import review_session
     from forgeflow.product.executor import ProductExecutionError
 
     calls = []
@@ -617,7 +617,7 @@ def test_authority_checked_at_model_and_observation_boundaries(
 ):
     from datetime import UTC, datetime
 
-    from forgeflow.investigation import review_session
+    from forgeflow.product import review_session
 
     class Clock(datetime):
         day = 1
@@ -726,7 +726,7 @@ def test_one_notified_line_never_expands_to_other_purchases(
 def test_transient_generation_probe_after_admission_can_retry_same_turn(
     tmp_path, real_bundle, monkeypatch, probe
 ):
-    from forgeflow.investigation import review_session
+    from forgeflow.product import review_session
     from forgeflow.product.executor import ProductExecutionError
 
     calls = []

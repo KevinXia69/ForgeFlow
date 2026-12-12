@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from ..superagent.store import ControlStore
+from ..control.store import ControlStore
 
 
 class PublicationConflict(RuntimeError):

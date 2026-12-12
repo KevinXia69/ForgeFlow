@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
-from .contracts import EffectKind, SourceState
+from .contracts import Admission, EffectKind, SourceState
 from .engine import ControlEngine
 from .identity import TenantContext
 from .store import ControlStore
@@ -61,6 +61,8 @@ class SourceEvent:
     condition: str = "event"
     severity: str = "medium"
     goal_kind: str | None = None
+    # A replay of an observation must not acquire a larger model budget.
+    observe_only: bool = False
 
     @property
     def durable_goal_kind(self) -> str:
@@ -111,6 +113,26 @@ def _numeric(value: Any) -> float:
         return 0.0
 
 
+def _company_id(row: dict) -> int:
+    company = row.get("company_id")
+    if isinstance(company, (list, tuple)):
+        company = company[0] if company else None
+    return int(company or 0)
+
+
+def _purchase_cycle(previous: dict, row: dict) -> dict:
+    """Reconfirmation or an observed reopening starts the next commitment."""
+    state = str(row.get("state") or "")
+    approved = str(row.get("date_approve") or "") if state in {"purchase", "done", "cancel"} else ""
+    version = str(row.get("write_date") or "")
+    if version and version < previous.get("version", ""):
+        raise SourceError("purchase_observation_stale")
+    reopened = previous.get("state") == "cancel" and state != "cancel"
+    reconfirmed = approved and previous.get("approved") and previous["approved"] != approved
+    return {"cycle": int(previous.get("cycle", 1)) + int(bool(reopened or reconfirmed)),
+            "state": state, "approved": approved, "version": version}
+
+
 class SourceStateStore:
     """Per-object observation state, persisted when a control store is supplied.
 
@@ -138,8 +160,34 @@ class SourceStateStore:
         self.store.connection.commit()
         return dict(row["state"]) if row else {}
 
+    def purchase_cycle(self, order: dict, *, baseline: dict | None = None) -> int:
+        """Manual reads and polling share this counter, independent of delivery checkpoints."""
+        key = f"purchase_commitment:{_company_id(order)}:{int(order['id'])}"
+        initial = {"state": (baseline or {}).get("state"), "cycle": 1}
+        if not self.durable:
+            current = _purchase_cycle(self._memory.get(key, initial), order)
+            self._memory[key] = current
+            return current["cycle"]
+        from psycopg.types.json import Jsonb
+
+        with self.store.transaction() as cursor:
+            cursor.execute(
+                "INSERT INTO control_source_state(tenant_id, source_id, state) "
+                "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (self.tenant_id, key, Jsonb(initial)))
+            previous = cursor.execute(
+                "SELECT state FROM control_source_state WHERE tenant_id=%s AND source_id=%s "
+                "FOR UPDATE", (self.tenant_id, key)).fetchone()["state"]
+            current = _purchase_cycle(previous, order)
+            if current != previous:
+                cursor.execute(
+                    "UPDATE control_source_state SET state=%s, updated_at=now() "
+                    "WHERE tenant_id=%s AND source_id=%s", (Jsonb(current), self.tenant_id, key))
+            return current["cycle"]
+
     def save(self, source_id: str, state: dict, *, cursor_value: int = 0,
-             last_event_at: datetime | None = None) -> None:
+             last_event_at: datetime | None = None, events: Iterable[SourceEvent] = (),
+             observe_only: bool = False) -> None:
         if not self.durable:
             self._memory[source_id] = dict(state)
             return
@@ -154,6 +202,31 @@ class SourceStateStore:
                 "last_event_at=COALESCE(EXCLUDED.last_event_at, "
                 "control_source_state.last_event_at), updated_at=now()",
                 (self.tenant_id, source_id, Jsonb(state), int(cursor_value), last_event_at))
+            for event in events:
+                cursor.execute(
+                    "INSERT INTO control_source_pending_events "
+                    "(tenant_id, source_id, external_event_id, payload) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (tenant_id, source_id, external_event_id) DO NOTHING",
+                    (self.tenant_id, event.source_id, event.external_event_id,
+                     Jsonb(asdict(event) | {"observe_only": observe_only})))
+
+    def pending_events(self, source_id: str) -> list[SourceEvent]:
+        """Keep the exact observed facts until the control engine has a receipt."""
+        if not self.durable:
+            return []
+        with self.store.transaction() as cursor:
+            cursor.execute(
+                "DELETE FROM control_source_pending_events p USING control_triggers t, "
+                "control_trigger_admissions a WHERE p.tenant_id=%s AND p.source_id=%s "
+                "AND t.tenant_id=p.tenant_id AND t.source_id=p.source_id "
+                "AND t.external_event_id=p.external_event_id "
+                "AND t.payload_hash=p.payload->>'payload_hash' AND a.trigger_id=t.id",
+                (self.tenant_id, source_id))
+            rows = cursor.execute(
+                "SELECT payload FROM control_source_pending_events "
+                "WHERE tenant_id=%s AND source_id=%s ORDER BY created_at, external_event_id",
+                (self.tenant_id, source_id)).fetchall()
+        return [SourceEvent(**row["payload"]) for row in rows]
 
     def cursor(self, cursor_key: str) -> str | None:
         if not self.durable:
@@ -186,12 +259,18 @@ class OdooPurchaseSource:
 
     SOURCE_ID = "odoo20.purchase_order"
 
+    @classmethod
+    def checkpoint(cls, row: dict) -> str:
+        return f"{cls.SOURCE_ID}:company:{_company_id(row)}:{int(row['id'])}"
+
     def __init__(self, adapter, *, horizon_days: int = 30,
                  state_store: SourceStateStore | None = None,
-                 page_size: int = 200, max_pages: int = 50) -> None:
+                 page_size: int = 200, max_pages: int = 50,
+                 policy: str = SourceState.AUTO_INVESTIGATE.value) -> None:
         self.adapter = adapter
         self.horizon_days = max(1, int(horizon_days))
         self.state = state_store or SourceStateStore(None)
+        self.policy = policy
         if page_size < 1 or max_pages < 1:
             raise SourceError("source_paging_invalid")
         self.page_size = int(page_size)
@@ -199,50 +278,58 @@ class OdooPurchaseSource:
         self.last_report = ScanReport(self.SOURCE_ID)
 
     def scan(self, now: datetime | None = None) -> list[SourceEvent]:
+        return list(self.iter_events(now))
+
+    def iter_events(self, now: datetime | None = None) -> Iterator[SourceEvent]:
         moment = now or datetime.now(UTC)
         today = moment.date()
         horizon = today + timedelta(days=self.horizon_days)
         report = ScanReport(self.SOURCE_ID)
-        events: list[SourceEvent] = []
+        self.last_report = report
+        emitted: set[str] = set()
+        if self.policy != SourceState.OFF.value:
+            # Deliver saved facts even if the next ERP page is unavailable.
+            for event in self.state.pending_events(self.SOURCE_ID):
+                emitted.add(event.external_event_id)
+                report.events += 1
+                yield event
         offset = 0
-        seen_orders: set[int] = set()
         for page in range(self.max_pages):
-            rows = self._page(offset)
+            rows = self._page(offset, horizon)
             report.pages += 1
             if not rows:
                 break
             for row in rows:
                 order_id = int(row["id"])
-                seen_orders.add(order_id)
                 report.rows += 1
-                events.extend(self._evaluate(row, today=today, horizon=horizon,
-                                             cursor=order_id))
+                for event in self._evaluate(row, today=today, cursor=order_id):
+                    if event.external_event_id not in emitted:
+                        emitted.add(event.external_event_id)
+                        report.events += 1
+                        yield event
             if len(rows) < self.page_size:
                 break
             offset += self.page_size
         else:
             # The page budget ran out with a full page still returning rows.
             report.truncated = True
-        report.events = len(events)
-        self.last_report = report
-        # A truncated scan must not look like full-enterprise coverage.
-        return events
 
-    def _page(self, offset: int) -> list[dict]:
-        horizon = (datetime.now(UTC) + timedelta(days=self.horizon_days)).strftime("%Y-%m-%d")
+    def _page(self, offset: int, horizon: date) -> list[dict]:
         return self.adapter.search_read(
             "purchase.order",
             [("state", "in", ["purchase", "sent", "cancel"]),
-             ("date_planned", "<=", horizon)],
-            ["id", "name", "state", "date_planned", "partner_id", "company_id"],
+             ("date_planned", "<=", horizon.isoformat())],
+            ["id", "name", "state", "date_planned", "partner_id", "company_id",
+             "date_approve", "write_date"],
             limit=self.page_size, order="id asc", offset=offset) or []
 
-    def _evaluate(self, row: dict, *, today: date, horizon: date,
-                  cursor: int) -> list[SourceEvent]:
+    def _evaluate(self, row: dict, *, today: date, cursor: int) -> list[SourceEvent]:
         order_id = int(row["id"])
         order_ref = f"purchase.order:{order_id}"
-        state_key = f"{self.SOURCE_ID}:{order_id}"
-        previous = self.state.load(state_key)
+        state_key = self.checkpoint(row)
+        # The old poller stored one checkpoint per globally unique Odoo id.
+        previous = self.state.load(state_key) or self.state.load(f"{self.SOURCE_ID}:{order_id}")
+        cycle = self.state.purchase_cycle(row, baseline=previous.get("current"))
         ordered, received = self._receipt_totals(order_id) if row.get("state") in {
             "purchase", "sent"} else (0.0, 0.0)
         current = {
@@ -255,9 +342,14 @@ class OdooPurchaseSource:
         }
         events: list[SourceEvent] = []
         if previous:
+            event_row = {key: value for key, value in row.items()
+                         if key not in {"date_approve", "write_date"}}
             events.extend(self._transitions(previous, current, order_ref=order_ref,
-                                            order_id=order_id, row=row, today=today))
-        self.state.save(state_key, {"current": current}, cursor_value=cursor)
+                                            cycle=cycle, row=event_row, today=today))
+        self.state.save(state_key, {"current": current, "cycle": cycle},
+                        cursor_value=cursor,
+                        events=events if self.policy != SourceState.OFF.value else (),
+                        observe_only=self.policy == SourceState.OBSERVE.value)
         return events
 
     def _receipt_totals(self, order_id: int) -> tuple[float, float]:
@@ -272,14 +364,16 @@ class OdooPurchaseSource:
         return ordered, received
 
     def _transitions(self, previous: dict, current: dict, *, order_ref: str,
-                     order_id: int, row: dict, today: date) -> list[SourceEvent]:
+                     cycle: int, row: dict, today: date) -> list[SourceEvent]:
         prior = previous.get("current") or {}
         prior_state = str(prior.get("state") or "")
         now_state = current["state"]
         facts = {"purchase_order": row, "previous": prior, "current": current}
         events: list[SourceEvent] = []
-        if prior_state in {"purchase", "sent"} and now_state == "cancel":
-            events.append(self._event("supply_cancelled", order_ref, facts, row,
+        renewed = prior_state == "cancel" and cycle > int(previous.get("cycle", 1))
+        if now_state == "cancel" and (prior_state in {"purchase", "sent"} or renewed):
+            cancellation = {**facts, "cycle": cycle} if cycle > 1 else facts
+            events.append(self._event("supply_cancelled", order_ref, cancellation, row,
                                       severity="high"))
         prior_date = _as_date(prior.get("date_planned"))
         current_date = _as_date(current.get("date_planned"))
@@ -311,13 +405,48 @@ class OdooPurchaseSource:
     def admit(self, engine: ControlEngine, ctx: TenantContext,
               events: Iterable[SourceEvent], *, new_only: bool = False,
               policy: str = SourceState.AUTO_INVESTIGATE.value) -> list[str]:
-        return admit_events(engine, ctx, events, new_only=new_only, policy=policy)
+        return admit_events(engine, ctx, events, new_only=new_only, policy=policy,
+                            adapter=self.adapter)
+
+
+def admit_purchase_cancellation(engine: ControlEngine, ctx: TenantContext, *,
+                                order: dict, reason: str, replacement_goal: str = "commitment",
+                                adapter=None) -> Admission:
+    """Record a workbench request without queuing another investigation worker."""
+    company_id, order_id = _company_id(order), int(order["id"])
+    if company_id <= 0 or not order.get("state"):
+        raise SourceError("purchase_identity_missing")
+    state = SourceStateStore(engine.store, ctx.tenant_id)
+    baseline = state.load(f"{OdooPurchaseSource.SOURCE_ID}:{order_id}").get("current")
+    cycle = state.purchase_cycle(order, baseline=baseline)
+    key = f"{company_id}:{order_id}:{cycle}"
+    correlation = _cancellation_identity(engine, ctx, adapter, company_id, order_id, cycle)
+    evidence = {"purchase_order_id": order_id, "company_id": company_id, "cycle": cycle,
+                "reason": reason, "replacement_goal": replacement_goal, "actor": ctx.principal_id}
+    digest = _digest(evidence)
+    return engine.admit_trigger(
+        ctx, source_id="workbench.purchase_cancellation", external_event_id=f"{key}:{digest}",
+        payload_hash=digest, object_ref=f"purchase.order:{order_id}",
+        goal=CONDITION_GOALS["supply_cancelled"], goal_kind="supply_cancelled",
+        **correlation,
+        initial_effect_kind=None, initial_payload={"input": evidence})
+
+
+def _cancellation_identity(engine: ControlEngine, ctx: TenantContext, adapter,
+                           company_id: int, order_id: int, cycle: int) -> dict:
+    legacy = None
+    if cycle == 1 and adapter is not None:
+        from .tasks import legacy_cancellation_ticket
+
+        legacy = legacy_cancellation_ticket(engine.store, adapter, tenant_id=ctx.tenant_id,
+                                            company_id=company_id, order_id=order_id)
+    return {"cancellation_key": f"{company_id}:{order_id}:{cycle}", "legacy_ticket_id": legacy}
 
 
 def admit_events(engine: ControlEngine, ctx: TenantContext,
                  events: Iterable[SourceEvent], *, new_only: bool = False,
                  policy: str = SourceState.AUTO_INVESTIGATE.value,
-                 capability: str = "assess") -> list[str]:
+                 capability: str = "assess", adapter=None) -> list[str]:
     """Admit source events under the configured continuous-watch policy.
 
     ``observe`` records the work that *would* be triggered without spending model
@@ -330,7 +459,15 @@ def admit_events(engine: ControlEngine, ctx: TenantContext,
         return []
     tickets: list[str] = []
     for event in events:
-        investigate = policy == SourceState.AUTO_INVESTIGATE.value
+        investigate = policy == SourceState.AUTO_INVESTIGATE.value and not event.observe_only
+        correlation = {}
+        facts = event.facts or {}
+        order = facts.get("purchase_order") or {}
+        if (event.source_id == OdooPurchaseSource.SOURCE_ID and event.condition == "supply_cancelled"
+                and _company_id(order) and order.get("id")):
+            company_id, order_id = _company_id(order), int(order["id"])
+            cycle = int(facts.get("cycle", 1))  # Pending pre-upgrade events belong to cycle one.
+            correlation = _cancellation_identity(engine, ctx, adapter, company_id, order_id, cycle)
         admission = engine.admit_trigger(
             ctx,
             source_id=event.source_id,
@@ -350,6 +487,7 @@ def admit_events(engine: ControlEngine, ctx: TenantContext,
                                        "condition": event.condition,
                                        "severity": event.severity,
                                        "facts": event.facts or {}}},
+            **correlation,
         )
         if new_only and admission.duplicate:
             continue
@@ -379,21 +517,26 @@ class SourceScanner:
 
     def scan(self, source_type: str, *, horizon_days: int = 30,
              now: datetime | None = None, tenant_id: str | None = None) -> list[SourceEvent]:
+        return list(self.iter_events(source_type, horizon_days=horizon_days, now=now,
+                                     tenant_id=tenant_id))
+
+    def iter_events(self, source_type: str, *, horizon_days: int = 30,
+                    now: datetime | None = None, tenant_id: str | None = None
+                    ) -> Iterator[SourceEvent]:
         if source_type != OdooPurchaseSource.SOURCE_ID:
             raise SourceError(f"source_type_unsupported:{source_type}")
         source = OdooPurchaseSource(
             self.adapter, horizon_days=horizon_days,
             state_store=self._state_store(tenant_id or self.tenant_id or ""),
-            page_size=self.page_size, max_pages=self.max_pages)
-        events = source.scan(now=now)
+            page_size=self.page_size, max_pages=self.max_pages, policy=self.policy)
+        yield from source.iter_events(now=now)
         self.last_report = source.last_report
-        return events
 
     def admit(self, engine: ControlEngine, ctx: TenantContext,
               events: Iterable[SourceEvent], *, new_only: bool = False,
               policy: str | None = None) -> list[str]:
         return admit_events(engine, ctx, events, new_only=new_only,
-                            policy=policy or self.policy)
+                            policy=policy or self.policy, adapter=self.adapter)
 
 
 class ConditionSource:
@@ -496,7 +639,8 @@ class SourceLoop:
         self.interval_seconds = float(interval_seconds)
 
     def run_once(self, engine: ControlEngine, ctx: TenantContext) -> list[str]:
-        return self.source.admit(engine, ctx, self.source.scan())
+        scan = getattr(self.source, "iter_events", self.source.scan)
+        return self.source.admit(engine, ctx, scan())
 
     def run(self, engine: ControlEngine, ctx: TenantContext, stop_event) -> int:
         admitted = 0
@@ -540,14 +684,17 @@ def refresh_observed_state(store: ControlStore, tenant_id: str, adapter, *,
         try:
             rows = adapter.search_read(
                 model, [("id", "=", order_id)],
-                ["id", "name", "state", "date_planned", "partner_id"], limit=1)
+                ["id", "name", "state", "date_planned", "partner_id", "company_id",
+                 "date_approve", "write_date"], limit=1)
         except Exception:  # the object is no longer readable; leave the baseline alone
             continue
         if not rows:
             continue
         row = rows[0]
         if model == "purchase.order":
-            source_id = f"{OdooPurchaseSource.SOURCE_ID}:{order_id}"
+            source_id = OdooPurchaseSource.checkpoint(row)
+            cycle = state.purchase_cycle(row, baseline=state.load(
+                f"{OdooPurchaseSource.SOURCE_ID}:{order_id}").get("current"))
             current = {
                 "state": str(row.get("state") or ""),
                 "date_planned": str(row.get("date_planned") or ""),
@@ -568,6 +715,6 @@ def refresh_observed_state(store: ControlStore, tenant_id: str, adapter, *,
                 pass
         else:
             continue
-        state.save(source_id, {"current": current}, cursor_value=order_id)
+        state.save(source_id, {"current": current, "cycle": cycle}, cursor_value=order_id)
         refreshed += 1
     return refreshed

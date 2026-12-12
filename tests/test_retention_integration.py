@@ -19,6 +19,7 @@ from forgeflow.planning.objectives import PRODUCT_OBJECTIVES
 from forgeflow.planning.tool import solve_blueprint
 from forgeflow.product import ProductCaseError, ProductCaseService
 from forgeflow.recovery import service
+from forgeflow.recovery.artifacts import verify_retention_binding
 from forgeflow.recovery.product_constraints import load_constraints
 from forgeflow.recovery.product_versions import owner_scope
 from forgeflow.recovery.storage import atomic_json, digest, read_json
@@ -191,7 +192,7 @@ def test_service_rejects_unbound_or_corrupt_refinement_audit(system, tamper):
     else:
         profile = None
     with pytest.raises(service.RecoveryError, match="retention_profile_binding_changed"):
-        service._check_retention_binding(profile, plan)
+        verify_retention_binding(profile, plan)
 
 
 def test_tampering_embedded_baseline_cannot_execute_with_prior_plan_identity(system):

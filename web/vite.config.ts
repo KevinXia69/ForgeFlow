@@ -1,5 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { fileURLToPath } from "node:url";
+import manifest from "./package.json" with { type: "json" };
+
+const root = fileURLToPath(new URL(".", import.meta.url));
+const shared = fileURLToPath(new URL("./src/shared", import.meta.url));
 
 // Local FastAPI workbench started with `uv run forgeflow api --port 8000`.
 // FORGEFLOW_API_PROXY exists only to point a dev server at another local API.
@@ -8,7 +13,16 @@ const API_TARGET = process.env.FORGEFLOW_API_PROXY?.trim() || "http://127.0.0.1:
 export default defineConfig({
   base: "/app/",
   plugins: [react()],
+  resolve: {
+    alias: {
+      "@workbench": fileURLToPath(new URL("./src", import.meta.url)),
+      "@forgeflow/workbench-ui": shared,
+    },
+    // Shared components must use this build's React context and UI dependencies.
+    dedupe: Object.keys(manifest.dependencies),
+  },
   server: {
+    fs: { allow: [root, shared] },
     proxy: {
       "/api": {
         target: API_TARGET,

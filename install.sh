@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # ForgeFlow one-command installer for macOS and Linux.
 set -euo pipefail
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  checkout_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -x "$checkout_dir/installer/start.sh" ] && [ -f "$checkout_dir/deploy/workbench/compose.yaml" ]; then
+    exec "$checkout_dir/installer/start.sh" "$@"
+  fi
+fi
 VERSION="${FORGEFLOW_VERSION:-3.11.0}"
 REPO="KevinXia69/ForgeFlow"
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"

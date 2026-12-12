@@ -194,6 +194,90 @@ def test_readback_targets_cover_every_touched_document() -> None:
 
 
 # --------------------------------------------------------------- acceptance
+def _supply_goal(goal="commitment"):
+    facts = {"replacement_goal": goal, "order": {"id": 7, "company_id": 1, "state": "cancel"},
+             "lines": [{"id": 17, "product_id": [1, "P"], "uom_id": [3, "U"],
+                        "product_qty": 12, "qty_received": 2, "date_planned": "2030-09-01"}]}
+    line = {"id": 100, "product_id": 1, "uom_id": 3, "product_qty": 10,
+            "qty_received": 0, "date_planned": "2030-08-31"}
+    order = {"id": 9, "origin": "purchase.order:7", "state": "purchase", "company_id": 1,
+             "confirmed_on": "2030-08-01",
+             "replacement_lines": [line]}
+    return facts, order, line
+
+
+def _outcome(facts, order):
+    checks = logic.replacement_checks(facts, [_create()], {"purchase.order:new:a2": order})
+    return logic.acceptance_status(checks)
+
+
+@pytest.mark.parametrize("header,line", [
+    ({"state": "draft"}, {}), ({"confirmed_on": "2030-09-02"}, {}), ({"company_id": 2}, {}), ({"origin": "purchase.order:8"}, {}),
+    ({}, {"product_id": 2}), ({}, {"uom_id": 4}), ({}, {"product_qty": 9.99}),
+    ({}, {"date_planned": "2030-09-02"})])
+def test_created_order_does_not_prove_restored_supply(header, line):
+    facts, order, replacement = _supply_goal()
+    assert _outcome(facts, order) == "verified"
+    order.update(header)
+    replacement.update(line)
+    assert _outcome(facts, order) == "unknown"
+
+
+@pytest.mark.parametrize("completeness", [{"truncated": True}, {"lines_complete": False},
+                                         {"complete": False}, {"query_failures": ["lines"]}])
+def test_incomplete_frozen_demand_stays_unknown(completeness):
+    facts, order, _ = _supply_goal()
+    facts["completeness"] = completeness
+    assert _outcome(facts, order) == "unknown"
+
+
+def test_only_explicit_purchase_sections_and_notes_are_excluded_from_frozen_demand():
+    facts, order, _ = _supply_goal()
+    facts["lines"].extend([{"display_type": "line_section"}, {"display_type": "line_note"}])
+    assert _outcome(facts, order) == "verified"
+    facts["lines"].append({"id": 19, "product_id": False})
+    assert _outcome(facts, order) == "unknown"
+
+
+def test_po_line_counts_once_and_must_meet_each_original_deadline():
+    facts, order, line = _supply_goal()
+    facts["lines"].append(dict(facts["lines"][0], id=18, product_qty=3, qty_received=0,
+                               date_planned="2030-08-15"))
+    # Plenty by the second deadline, nothing by the first one.
+    line["product_qty"] = 13
+    assert _outcome(facts, order) == "unknown"
+    line["date_planned"] = "2030-08-15"
+    assert _outcome(facts, order) == "verified"
+    order["replacement_lines"].append(line)
+    assert _outcome(facts, order) == "unknown"
+
+
+def test_receipt_requires_dated_completed_net_receipts_for_this_demand():
+    facts, order, line = _supply_goal("receipt")
+    line["qty_received"] = 10
+    assert _outcome(facts, order) == "unknown"
+    line["receipts"] = [{"quantity": 6, "date": "2030-08-31"}]
+    assert _outcome(facts, order) == "unknown"
+    line["receipts"].append({"quantity": 4, "date": "2030-09-01"})
+    assert _outcome(facts, order) == "verified"
+    line["qty_received"] = 9
+    assert _outcome(facts, order) == "unknown"
+    line["qty_received"] = 10
+    line["receipts"].append({"quantity": 1, "date": "2030-09-02"})
+    assert _outcome(facts, order) == "unknown"  # A return cannot prove earlier fulfilment.
+
+
+def test_legacy_replacement_does_not_credit_unallocated_stock_or_bad_snapshot():
+    facts, order, _ = _supply_goal()
+    del facts["replacement_goal"]
+    facts["replacement"] = {"stock_use": 1}
+    order["replacement_lines"][0]["product_qty"] = 9
+    assert _outcome(facts, order) == "unknown"
+    facts["lines"][0].pop("uom_id")
+    assert _outcome(facts, order) == "unknown"
+    assert logic.replacement_checks({}, [_create()], {}) == []
+
+
 def test_business_acceptance_reads_the_actual_business_state() -> None:
     actions = [_action("cancel", target=7), _action("keep", "preserve_supply", target=11)]
     readback = {

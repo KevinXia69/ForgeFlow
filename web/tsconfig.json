@@ -4,6 +4,18 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {
+      "@workbench/*": ["./src/*"],
+      "@forgeflow/workbench-ui/*": ["./src/shared/*"],
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "react-dom": ["./node_modules/@types/react-dom"],
+      "@forgeflow/dsh-primitives": ["./node_modules/@forgeflow/dsh-primitives"],
+      "micromark-util-symbol": ["./node_modules/micromark-util-symbol/lib/default.d.ts"],
+      "micromark-*": ["./node_modules/micromark-*"],
+      "mdast-util-*": ["./node_modules/mdast-util-*"],
+      "mdast": ["./node_modules/@types/mdast"]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "noUnusedLocals": true,

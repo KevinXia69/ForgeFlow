@@ -11,13 +11,12 @@
  *   - the API refuses a write with 403 review_read_only (the boundary is real,
  *     not just a disabled button)
  *
- * Usage: REVIEW_BASE=http://127.0.0.1:8080 INVITE=<review-invite> node e2e/review-e2e.mjs
+ * Usage: REVIEW_BASE=http://127.0.0.1:8080 node e2e/review-e2e.mjs
  */
 import { chromium } from "playwright-core";
 
 const base = process.env.REVIEW_BASE ?? "http://127.0.0.1:8080";
-const invite = process.env.INVITE;
-if (!invite) throw new Error("Expected REVIEW_BASE and INVITE; see usage above.");
+
 
 const assertions = [];
 const check = (ok, label, detail = "") => {
@@ -32,7 +31,7 @@ page.setDefaultTimeout(20000);
 
 try {
   // The review API is real: get a session the way a reviewer would.
-  const session = await context.request.post(`${base}/api/auth/session`, { data: { invite_code: invite } });
+  const session = await context.request.post(`${base}/api/auth/guest`, { headers: { Origin: new URL(base).origin } });
   check(session.ok(), "the review backend issues a session", `HTTP ${session.status()}`);
 
   // ---- the boundary is enforced by the server, not only by the UI ---------

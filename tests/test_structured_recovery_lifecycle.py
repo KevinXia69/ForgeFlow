@@ -24,7 +24,7 @@ from test_structured_budget_cases import current, make_structured_system, submit
 from forgeflow.investigation.cases import RESOURCE_FIELDS, CaseError, InvestigationCases
 from forgeflow.investigation.continuation import ContinuationCoordinator
 from forgeflow.investigation.fixtures import FixtureConnection, supplier_cancellation_control
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.investigation.intake import task_template
 from forgeflow.investigation.policy import (
     PartialPolicy,

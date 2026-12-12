@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,67 +11,21 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from .runview import (
+    MAX_JSON_BYTES as MAX_JSON_BYTES,
+)
+from .runview import (
     RUN_ID,
+    _boolean,
+    _json_file,
+    _local_file,
+    _number,
+    _text,
     build_run_view,
     legacy_record,
 )
 from .ui_trace import MAX_TRACE_BYTES, parse_pi_events
 
 ASSETS = Path(__file__).parent / "ui_assets"
-MAX_JSON_BYTES = 4 * 1024 * 1024
-
-
-def _local_file(path: Path, boundary: Path) -> bool:
-    try:
-        parts = path.relative_to(boundary).parts
-    except ValueError:
-        return False
-    cursor = boundary
-    if cursor.is_symlink():
-        return False
-    for part in parts:
-        cursor /= part
-        if cursor.is_symlink():
-            return False
-    return path.is_file() and path.resolve().is_relative_to(boundary.resolve())
-
-
-def _json_file(path: Path, boundary: Path) -> dict[str, Any] | None:
-    if not _local_file(path, boundary):
-        return None
-    try:
-        if path.stat().st_size > MAX_JSON_BYTES:
-            return None
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _text(value: object, limit: int = 200) -> str | None:
-    return value[:limit] if isinstance(value, str) else None
-
-
-def _number(value: object) -> float | int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value if math.isfinite(value) else None
-
-
-def _boolean(value: object) -> bool | None:
-    return value if isinstance(value, bool) else None
-
-
-def _elapsed(started: object, finished: object) -> float | None:
-    if not isinstance(started, str) or not isinstance(finished, str):
-        return None
-    try:
-        duration = (
-            datetime.fromisoformat(finished) - datetime.fromisoformat(started)
-        ).total_seconds()
-        return round(duration, 1) if duration >= 0 else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _run_order(record: dict[str, Any]) -> tuple[bool, datetime, str]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import httpx
 
-from .config import VECTOR_SIZE, SemanticConfig
+from .config import SemanticConfig
 from .http import semantic_client
 
 
@@ -25,7 +25,7 @@ def embed_texts(config: SemanticConfig, texts: list[str], client: httpx.Client |
             json={
                 "model": config.embedding_model,
                 "input": texts,
-                "dimensions": VECTOR_SIZE,
+                "dimensions": config.vector_size,
                 "encoding_format": "float",
             },
         )
@@ -45,6 +45,6 @@ def embed_texts(config: SemanticConfig, texts: list[str], client: httpx.Client |
         raise EmbeddingError("embedding_invalid_response") from None
     if len(vectors) != len(texts):
         raise EmbeddingError("embedding_count_mismatch")
-    if any(not isinstance(vector, list) or len(vector) != VECTOR_SIZE for vector in vectors):
-        raise EmbeddingError(f"embedding_dimension_mismatch:{VECTOR_SIZE}")
+    if any(not isinstance(vector, list) or len(vector) != config.vector_size for vector in vectors):
+        raise EmbeddingError(f"embedding_dimension_mismatch:{config.vector_size}")
     return vectors

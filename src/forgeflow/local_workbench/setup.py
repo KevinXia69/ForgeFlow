@@ -64,7 +64,7 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="utf-8">
 <label for="display_name">Local operator name / 本地操作员名称</label><input id="display_name" name="display_name" value="Local operator" maxlength="100" autocomplete="off">
 <p class="hint">Keys are stored in the private Docker configuration volume with restricted permissions, without at-rest encryption. They are not stored in browser storage or application logs. Keep backups private.</p><p id="update" class="hint" hidden>Leave an existing key blank to keep it. A different provider or server requires its own key. Your identity, data and internal credentials are preserved.</p>
 <button id="save" type="submit" disabled>Save and start / 保存并启动</button></fieldset></form>
-<p id="result" role="status" aria-live="polite">Authorizing this setup window…</p><div id="done" hidden><p>Save your private invite code, then use it to sign in or register in ForgeFlow. / 请保存邀请码，用它在本地 ForgeFlow 登录或注册。</p><code id="invite"></code><p>The launcher is starting services. This can take several minutes.</p><a href="http://127.0.0.1:17800/app/" target="_blank" rel="noreferrer">Open ForgeFlow / 打开 ForgeFlow</a></div></main>
+<p id="result" role="status" aria-live="polite">Authorizing this setup window…</p><div id="done" hidden><p>The launcher is starting services. This can take several minutes.</p><a href="http://127.0.0.1:17800/app/" target="_blank" rel="noreferrer">Open ForgeFlow / 打开 ForgeFlow</a></div></main>
 <script>
 'use strict';
 const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);
@@ -80,7 +80,7 @@ $('#protocol').addEventListener('change',()=>{$('#model_api_key').value='';$('#b
 for(const selector of ['#base_url','#model','#model_api_key','#custom_endpoint','#image_input'])$(selector).addEventListener('input',()=>{if(selector==='#base_url')$('#model_api_key').value='';if((selector==='#model'&&$('#model').value!==presets[$('#profile').value].model)||selector==='#base_url'||selector==='#custom_endpoint')$('#image_input').checked=false;invalidate();updateSearch();});
 $('#test').addEventListener('click',async()=>{invalidate();fields.disabled=true;$('#test-result').textContent='Testing the selected model and tools…';try{const data=await call('/test',{model_connection:connection(),model_api_key:$('#model_api_key').value});if(!data.ok)throw Error(data.detail||data.error||'connection_test_failed');receipt=data.test_receipt;$('#test-result').textContent='Connection and tools passed / 连接与工具调用通过';}catch(error){$('#test-result').textContent='Test failed: '+error.message;}finally{fields.disabled=false;$('#save').disabled=!receipt;updateSearch();}});
 call('/state').then(data=>{presets=data.presets;configured=data.configured;hasSavedSearchKey=!!data.has_deepseek_search_key;$('#profile').replaceChildren(...Object.entries(presets).map(([id,preset])=>{const option=document.createElement('option');option.value=id;option.textContent=preset.label;return option;}));$('#profile').value=data.model_connection?.preset||'deepseek_flash';setPreset($('#profile').value,data.model_connection);if(configured){$('#display_name').value=data.display_name;$('#update').hidden=false;}else{$('#dashscope_api_key').required=true;$('#siliconflow_api_key').required=true;}fields.disabled=false;result.textContent='';updateSearch();}).catch(()=>{result.className='error';result.textContent='This setup link is missing, expired, or already used. Run the launcher again. / 配置链接已失效，请重新运行启动器。';});
-$('#form').addEventListener('submit',async event=>{event.preventDefault();if(!receipt)return;const payload=Object.fromEntries(new FormData(event.target));delete payload.profile;payload.model_connection=connection();payload.test_receipt=receipt;fields.disabled=true;result.className='';result.textContent='Saving private configuration…';try{const data=await call('/configure',payload);for(const input of document.querySelectorAll('input[type=password]'))input.value='';$('#invite').textContent=data.invite_code;$('#done').hidden=false;$('#form').hidden=true;result.textContent='Saved. This one-time setup link is now closed. / 已保存，一次性配置链接已关闭。';}catch(error){fields.disabled=false;result.className='error';result.textContent='Could not save: '+error.message;}});
+$('#form').addEventListener('submit',async event=>{event.preventDefault();if(!receipt)return;const payload=Object.fromEntries(new FormData(event.target));delete payload.profile;payload.model_connection=connection();payload.test_receipt=receipt;fields.disabled=true;result.className='';result.textContent='Saving private configuration…';try{await call('/configure',payload);for(const input of document.querySelectorAll('input[type=password]'))input.value='';$('#done').hidden=false;$('#form').hidden=true;result.textContent='Saved. This one-time setup link is now closed. / 已保存，一次性配置链接已关闭。';}catch(error){fields.disabled=false;result.className='error';result.textContent='Could not save: '+error.message;}});
 </script></html>'''
 # A static hash policy permits only this bundled script; the page has no network assets.
 _SCRIPT = PAGE.split('<script>')[1].split('</script>')[0]
@@ -272,11 +272,11 @@ def make_handler(state: SetupState):
                 payload = json.loads(self.rfile.read(length))
                 if self.path == "/test":
                     return self._reply(200, state.test(self.headers["X-ForgeFlow-Setup"], payload))
-                value = state.save(self.headers["X-ForgeFlow-Setup"], payload)
+                state.save(self.headers["X-ForgeFlow-Setup"], payload)
             except (ValueError, UnicodeError, OSError) as error:
                 code = str(error) if isinstance(error, ConfigError) else "configuration_invalid"
                 return self._reply(400, {"error": code})
-            self._reply(200, {"ok": True, "invite_code": value["env"]["FORGEFLOW_INVITE_CODES"]})
+            self._reply(200, {"ok": True})
     return Handler
 
 

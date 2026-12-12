@@ -1,14 +1,16 @@
 """Real runtime defaults and mode-bound jobs; provider/ERP boundaries are synthetic."""
 import copy
+import hashlib
 import json
 import sys
+from pathlib import Path
 
 import pytest
 from investigation_support import EVENT
 from test_continuation_default_strategy import configured as _configured
 from test_continuation_default_strategy import workbench
 
-from forgeflow.investigation import runtime
+from forgeflow.api import continuation_workbench as runtime
 from forgeflow.investigation.cases import CaseError
 from forgeflow.investigation.service import InvestigationService
 from forgeflow.recovery.storage import atomic_json, read_json
@@ -38,6 +40,22 @@ def test_http_polling_reads_owner_snapshots_during_worker_admission(configured):
         assert host.cases.get(view['case_id'], 'owner') == view
         assert host.cases.list('owner') == [view]
         assert host.cases.list('another-owner') == []
+
+
+def test_previous_workbench_entry_reopens_runtime_with_original_binding_keys(configured):
+    from forgeflow.investigation.runtime import build_runtime
+
+    _, host, _, _ = build_runtime(**configured)
+    binding = read_json(configured["root"] / "runtime-binding.json")
+    sources = binding["decision_implementation"]["source_sha256"]
+    host_source = Path(runtime.__file__).parents[1] / "product/continuation_host.py"
+    assert sources["investigation/host.py"] == hashlib.sha256(host_source.read_bytes()).hexdigest()
+    assert set(sources) == {
+        "investigation/host.py", "investigation/cases.py", "investigation/continuation.py",
+        "api/investigation.py",
+    }
+    _, reopened, _, _ = runtime.build_runtime(**configured)
+    assert reopened.cases.root == host.cases.root
 
 
 def test_omitted_mode_uses_structured_input_and_never_dispatches_reply(configured, monkeypatch):

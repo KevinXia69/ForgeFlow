@@ -26,8 +26,8 @@ def main() -> int:
                       "documents": len(pack.documents), "mode": "check",
                       "source_paths": [document.source_path for document in pack.documents]}
         else:
+            from forgeflow.control.store import ControlStore
             from forgeflow.semantic import SemanticConfig
-            from forgeflow.superagent.store import ControlStore
 
             database_url = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "").strip()
             if not database_url:

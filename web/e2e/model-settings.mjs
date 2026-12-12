@@ -21,22 +21,17 @@ page.setDefaultTimeout(15_000);
 const pageErrors = [], unexpected = [], requests = [], testRequests = [];
 let platform = { configured: true, profile: 'deepseek_flash', model: 'deepseek-flash',
   base_url: 'https://api.deepseek.com/v1', can_override: true };
-let loggedIn = true, fallback = false;
+let workspace = 'synthetic-provider-scope', fallback = false;
 page.on('pageerror', error => pageErrors.push(error.message));
 await context.route('**/*', async route => {
   const req = route.request(), url = new URL(req.url());
   if (url.origin !== base) { unexpected.push('external'); return route.abort(); }
   if (!url.pathname.startsWith('/api/')) return route.continue();
   const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-  if (url.pathname === '/api/auth/me') return json(loggedIn
-    ? { scope_id: 'synthetic-provider-scope', deployment: 'hosted', display_name: 'Synthetic reviewer' }
-    : { detail: 'authentication_required' }, loggedIn ? 200 : 401);
+  if (url.pathname === '/api/auth/me') return json({ scope_id: workspace, deployment: 'hosted', guest: true });
   if (url.pathname === '/api/config') return json({ deployment: 'hosted', runner_enabled: false, accounts_enabled: false });
   if (url.pathname === '/api/settings/model') return json(platform);
   if (url.pathname === '/api/settings/model/test') { testRequests.push(req.postDataJSON()); return json({ ok: true, latency_ms: 7 }); }
-  if (url.pathname === '/api/auth/session' && req.method() === 'DELETE') {
-    loggedIn = false; return route.fulfill({ status: 204 });
-  }
   if (url.pathname === '/api/browser-reports') return route.fulfill({ status: 204 });
   if (url.pathname.startsWith('/api/assistant/') || /^\/api\/product\/cases\/[^/]+\/ask(?:\/stream)?$/.test(url.pathname)) {
     const body = req.postDataJSON(); requests.push({ path: url.pathname, body });
@@ -106,7 +101,7 @@ try {
   await page.getByText('Connection OK (7 ms).', { exact: true }).waitFor();
   check(testRequests.at(-1).model.api === 'openai-responses', 'connection test sends selected protocol');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.getByText('Enabled for this tab until refresh or logout.', { exact: true }).waitFor();
+  await page.getByText('Enabled for this tab until refresh.', { exact: true }).waitFor();
   check(await page.evaluate(() => !JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]).includes('synthetic-test-key')), 'BYOK absent from durable browser storage');
   await page.locator('.settings-close').click();
   await send('Synthetic provider stream check');
@@ -141,32 +136,41 @@ try {
   await select('#settings-model-choice', 'Anthropic');
   await page.locator('#settings-api-key').fill('synthetic-test-key');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.getByText('Enabled for this tab until refresh or logout.', { exact: true }).waitFor();
-  const held = await page.evaluate(async () => {
-    const module = await import('/app/src/modelConfig.ts');
+  await page.getByText('Enabled for this tab until refresh.', { exact: true }).waitFor();
+  // Import the same Vite module instance as the UI. A second URL for this
+  // module would allocate another, empty map of in-memory keys.
+  const modelModule = await page.evaluate(() => performance.getEntriesByType('resource')
+    .find(entry => new URL(entry.name).pathname.endsWith('/modelConfig.ts'))?.name);
+  assert.ok(modelModule, 'the model configuration module was loaded');
+  const held = await page.evaluate(async url => {
+    const module = await import(url);
     return Boolean(module.loadModelConfig('synthetic-provider-scope', 'hosted'));
-  });
+  }, modelModule);
   check(held, 'hosted override exists only in this document memory');
-  const guarded = await page.evaluate(async () => {
-    const module = await import('/app/src/modelConfig.ts');
+  const guarded = await page.evaluate(async url => {
+    const module = await import(url);
     const unsafe = ['http://127.0.0.1/v1', 'https://127.0.0.1/v1', 'https://localhost/v1',
       'https://10.0.0.1/v1', 'https://user:pass@example.com/v1', 'https://example.com/v1?key=x'];
     return unsafe.every(value => !module.isPublicModelEndpoint(value))
       && module.isPublicModelEndpoint('https://api.openai.com/v1')
       && module.supportsModelImages({ profile: 'custom', base_url: '', model: '', api_key: '' })
       && !module.supportsModelImages({ image_input: false });
-  });
+  }, modelModule);
   check(guarded, 'endpoint and capability guards preserve legacy default compatibility');
+  check(await page.getByRole('button', { name: 'Sign out', exact: true }).count() === 0, 'settings have no account actions');
+  workspace = 'synthetic-next-workspace';
   await Promise.all([
-    page.waitForEvent('load'),
-    page.getByRole('button', { name: 'Sign out', exact: true }).click(),
+    page.waitForEvent('framenavigated', frame => frame === page.mainFrame()),
+    page.evaluate(() => window.dispatchEvent(new Event('focus'))),
   ]);
-  await page.waitForFunction(() => !document.querySelector('[data-home-view]'));
-  const retired = await page.evaluate(async () => {
-    const module = await import('/app/src/modelConfig.ts');
+  await page.locator('[data-home-view]').waitFor();
+  check(await page.evaluate(() => sessionStorage.getItem('forgeflow.tab-scope')) === workspace,
+    'focus refreshes the active workspace after a cookie change');
+  const retired = await page.evaluate(async url => {
+    const module = await import(url);
     return module.loadModelConfig('synthetic-provider-scope', 'hosted');
-  });
-  check(retired === null, 'logout clears BYOK');
+  }, modelModule);
+  check(retired === null, 'workspace change clears BYOK');
   check(pageErrors.length === 0 && unexpected.length === 0, 'no page errors or external/business writes');
   console.log(JSON.stringify({ ok: true, checks: checks.length, scope: 'real Chrome UI; synthetic API transport; no providers or ERP' }));
 } finally {

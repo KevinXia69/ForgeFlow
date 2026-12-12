@@ -53,6 +53,21 @@ def test_config_secrets_permissions_tls_and_service_boundaries(files, payload):
     assert (mounts['qdrant'] / 'cert.pem').read_bytes() in (path.parent / 'ca-bundle.pem').read_bytes()
 
 
+def test_existing_installation_keeps_its_operator_without_entering_an_invite(files, payload):
+    from forgeflow.api.auth import invite_principal_id
+    from forgeflow.api.settings import create_settings
+
+    path, mounts = files
+    old = config.save_configuration(payload, path, mounts=mounts)
+    env = old["env"]
+    del env["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"]
+    env["FORGEFLOW_INVITE_CODES"] = "existing-installation-invite"
+    expected = invite_principal_id(create_settings(env), env["FORGEFLOW_INVITE_CODES"])
+    path.write_text(json.dumps(old))
+    upgraded = config.load_config(path)
+    assert upgraded["env"]["FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"] == expected
+
+
 def test_update_keys_preserves_installation_database_identity_and_tls(files, payload):
     path, mounts = files
     before = config.save_configuration(payload, path, mounts=mounts)
@@ -151,7 +166,8 @@ def test_actual_http_setup_one_time_token_no_secret_readback(server, payload, ca
     payload = {**payload, 'test_receipt': tested['test_receipt']}
     status, _, response = request('POST', '/configure', json.dumps(payload))
     assert status == 200
-    assert json.loads(response)['invite_code'] == config.load_config(state.path)['env']['FORGEFLOW_INVITE_CODES']
+    assert json.loads(response) == {"ok": True}
+    assert 'FORGEFLOW_INVITE_CODES' not in config.load_config(state.path)['env']
     assert request('POST', '/configure', json.dumps(payload))[0] == 403
     assert request('GET', '/state')[0] == 403
     assert 'chat-secret' not in capsys.readouterr().out

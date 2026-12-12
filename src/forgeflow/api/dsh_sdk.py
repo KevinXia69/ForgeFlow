@@ -18,10 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from .answer_text import clean_answer
-from .dsh_harness import (
+from .dsh_config import DshHarnessConfig
+from .dsh_reply import (
     MAX_ACTIVITY,
-    DshReply,
-    DshUnavailable,
     _answer_sources,
     _finish_tool_step,
     _knowledge_passages,
@@ -30,6 +29,7 @@ from .dsh_harness import (
     _short,
     _tool_step,
 )
+from .dsh_types import DshReply, DshUnavailable
 from .model_settings import assistant_model
 
 
@@ -137,7 +137,7 @@ def _events_to_view(events: list[dict[str, Any]]) -> tuple[
     return clean_answer(final), activity[:MAX_ACTIVITY], session_id, passages, tool_citations
 
 
-class SdkDshHarness:
+class SdkDshHarness(DshHarnessConfig):
     """Persistent SDK-backed harness with explicit session ids."""
 
     def __init__(
@@ -185,52 +185,9 @@ class SdkDshHarness:
             return None
         if os.environ.get("FORGEFLOW_DSH_ENABLED", "").lower() not in ("1", "true", "yes"):
             return None
-        cli = os.environ.get("FORGEFLOW_DSH_CLI", "").strip()
-        patch = os.environ.get("FORGEFLOW_DSH_PATCH", "").strip()
-        if not cli or not patch:
-            return None
-        from .dsh_environment import runtime_directories
-
-        home, workspace = runtime_directories(os.environ)
-        return cls(
-            cli=Path(cli), patch=Path(patch),
-            home=home, workspace=workspace,
-            node=os.environ.get("FORGEFLOW_DSH_NODE", "node"),
-            model=os.environ.get("FORGEFLOW_DSH_MODEL", "deepseek-flash"),
-            reasoning_effort=os.environ.get("FORGEFLOW_DSH_REASONING_EFFORT"),
-        )
-
-    def with_evidence(self, evidence: Path):
-        from .dsh_environment import share_scoped_patch
-        from .dsh_permissions import scoped_image_root, scoped_patch
-        image_root = scoped_image_root(self.workspace, evidence)
-        try:
-            patch = scoped_patch(self.patch, evidence, image_root=image_root,
-                image_tool_module=self.cli.parent.parent.parent / "dsh-tool-fs/lib/index.js",
-                reasoning_effort=self.reasoning_effort)
-            share_scoped_patch(patch)
-        except (OSError, ValueError):
-            raise DshUnavailable("dsh_permissions_unavailable") from None
-        scoped = type(self)(
-            cli=self.cli, patch=patch, home=self.home, workspace=self.workspace,
-            node=self.node, model=self.model, timeout=self.timeout,
-            sessions_file=evidence.with_suffix(".sessions.json"),
-            knowledge_root=self.knowledge_root,
-            reasoning_effort=self.reasoning_effort,
-        )
-        scoped.evidence_path = evidence
-        scoped.image_root = image_root
-        scoped._composition_source = self.patch
-        return scoped
-
-    def with_model(self, settings):
-        from .dsh_permissions import bind_model_harness
-
-        return bind_model_harness(self, settings)
+        return cls._from_environment_paths()
 
     def close(self) -> None:
-        from .dsh_permissions import close_model_harness
-
         runtime = self._harness
         try:
             if self._harness is not None:
@@ -244,10 +201,7 @@ class SdkDshHarness:
                         config.env.pop("FORGEFLOW_CHAT_API_KEY", None)
             self._harness = None
             self._sessions.clear()
-            close_model_harness(self)
-
-    def configured(self) -> bool:
-        return self.cli.is_file() and self.patch.is_file() and self.workspace.is_dir()
+            super().close()
 
     def _load(self) -> dict[str, str]:
         try:

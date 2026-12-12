@@ -56,19 +56,7 @@
         评审只读实例 · 运行记录为历史录制，不含执行与审批写入
       </div>
 
-      <section id="login-card" class="login-wrap" aria-labelledby="login-title">
-        <div class="login-card">
-          <h1 id="login-title">回到你的处置工作台</h1>
-          <p class="muted">输入邀请码，查看历史运行、恢复计划与审批记录。</p>
-          <form id="login-form" novalidate>
-            <label for="invite-code">邀请码</label>
-            <input id="invite-code" name="invite_code" type="password"
-                   autocomplete="current-password" required>
-            <button id="login-button" type="submit" class="primary">进入工作台</button>
-            <p id="login-error" class="error" role="alert" hidden></p>
-          </form>
-        </div>
-      </section>
+      <p id="workspace-error" class="error" role="alert" hidden>暂时无法打开工作区。<button id="workspace-retry" type="button">重试加载</button></p>
 
       <section id="app-panel" class="app-panel" hidden>
         <div id="view-assistant" class="view">

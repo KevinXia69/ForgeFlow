@@ -27,7 +27,8 @@ def _matches(domain, row):
 @pytest.fixture
 def business_adapter(monkeypatch):
     from forgeflow.integrations import odoo20
-    from forgeflow.superagent import bindings, store
+    from forgeflow.control import bindings, store
+    from forgeflow.superagent import bindings as agent_bindings
 
     class Adapter:
         def __init__(self):
@@ -66,7 +67,7 @@ def business_adapter(monkeypatch):
     monkeypatch.setattr(store, "ControlStore", lambda url: SimpleNamespace(
         migrate=lambda: None, close=lambda: None))
     monkeypatch.setenv("FORGEFLOW_CONTROL_TENANT_ID", "unrelated-default-tenant")
-    monkeypatch.setattr(bindings, "principal_context", lambda *a, **kw:
+    monkeypatch.setattr(agent_bindings, "principal_context", lambda *a, **kw:
                         SimpleNamespace(tenant_id="bound-principal-tenant"))
 
     def bound_user(*a, **kwargs):
@@ -113,11 +114,12 @@ def test_purchase_search_rejects_empty_bound_company_scope(client, settings, bus
 @pytest.mark.parametrize("failure", ["unbound", "missing_user", "lookup_error", "missing_control", "control_error"])
 def test_business_reads_fail_closed_when_company_scope_cannot_be_resolved(
         client, settings, business_adapter, monkeypatch, endpoint, failure):
-    from forgeflow.superagent import bindings, store
+    from forgeflow.control import bindings, store
+    from forgeflow.superagent import bindings as agent_bindings
 
     expected = 403
     if failure == "unbound":
-        monkeypatch.setattr(bindings, "principal_context", lambda *a, **kw: None)
+        monkeypatch.setattr(agent_bindings, "principal_context", lambda *a, **kw: None)
     elif failure == "missing_user":
         monkeypatch.setattr(bindings, "odoo_user_id_for", lambda *a, **kw: None)
     elif failure == "lookup_error":

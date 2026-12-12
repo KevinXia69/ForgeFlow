@@ -1,5 +1,8 @@
 """Persisted UI intent dispatch and recovery without replacement workers."""
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 from test_continuation_worker import runner_for
@@ -7,8 +10,19 @@ from test_investigation_continuation import make_system
 
 from forgeflow.investigation.cases import CaseError
 from forgeflow.investigation.continuation import ContinuationCoordinator
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.recovery.storage import atomic_json, read_json
+
+
+def test_background_host_can_start_without_loading_the_http_application():
+    source = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run([sys.executable, "-I", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from forgeflow.product.continuation_host import ContinuationHost
+assert "forgeflow.api.app" not in sys.modules
+assert "fastapi" not in sys.modules
+""", str(source)], check=True)
 
 
 def setup(tmp_path, runner=None):

@@ -1,7 +1,7 @@
-import { hasNewSpendBasis } from "./decisionSummary";
+import { hasNewSpendBasis } from "@forgeflow/workbench-ui/decisionSummary";
 import type { Translate } from "./i18n";
 import type { CaseFile } from "./types";
-import { marginFloor, preparationPending } from "./caseUi";
+import { marginFloor, preparationPending } from "@forgeflow/workbench-ui/caseUi";
 
 export function canContinuePreparation(caseFile: CaseFile): boolean {
   const decision = caseFile.decision;

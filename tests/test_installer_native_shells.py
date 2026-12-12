@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -15,7 +17,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SHELLS = ["pwsh", "powershell"] if os.name == "nt" else ["bash"]
+SHELLS = ["pwsh", "powershell"] if os.name == "nt" else ["bash"] + (["pwsh"] if shutil.which("pwsh") else [])
 FAKE_DOCKER = r'''
 import json, os, sys
 args = sys.argv[1:]
@@ -37,8 +39,14 @@ if cmd[:2] == ['-f', 'compose.source.yaml']:
 if cmd[:1] == ['ps']:
     print('api\nsupervisor' if os.environ.get('FF_RUNNING') else '')
     sys.exit(0)
-if 'quiesce' in cmd:
-    sys.exit(int(os.environ.get('FF_QUIESCE_FAIL', '0')))
+if cmd[:5] == ['exec', '-T', 'supervisor', 'python', '-c']:
+    if os.environ.get('FF_DOCKER_DISCONNECT'):
+        sys.exit(125)
+    import types
+    runtime = types.ModuleType('forgeflow.local_workbench.runtime')
+    runtime.main = lambda argv: int(os.environ.get('FF_QUIESCE_FAIL', '0')) if argv == ['quiesce'] else 0
+    sys.modules[runtime.__name__] = runtime
+    exec(cmd[-1], {'__name__': '__main__'})
 if 'doctor' in cmd:
     sys.exit(0)
 if cmd[:1] == ['pull']:
@@ -55,13 +63,23 @@ sys.exit(0)
 '''
 
 
+@pytest.mark.parametrize("launcher", ["Start-ForgeFlow.ps1", "Stop-ForgeFlow.ps1"])
+def test_powershell_drain_accepts_utf8_preamble_and_rejects_empty_input(launcher):
+    source = (ROOT / "installer" / launcher).read_text(encoding="utf-8")
+    [command] = re.findall(r"'supervisor','python','-c','([^']+)'", source)
+    for body, expected in [(b"raise SystemExit(0)", 0), (b"raise SystemExit(7)", 7), (b"", 1)]:
+        result = subprocess.run([sys.executable, "-c", command],
+                                input=b"\xef\xbb\xbf" + body + b"\r\n", timeout=10)
+        assert result.returncode == expected
+
+
 @pytest.fixture(params=SHELLS)
 def native_bundle(tmp_path, request):
     shell = shutil.which(request.param)
     assert shell is not None, f"Required native shell {request.param} is missing"
     folder = tmp_path / "bundle with spaces and 中文"
     folder.mkdir()
-    for name in ("start.sh", "stop.sh", "Start-ForgeFlow.ps1", "Stop-ForgeFlow.ps1"):
+    for name in ("start.sh", "stop.sh", "Start-ForgeFlow.ps1", "Stop-ForgeFlow.ps1", "drain.py"):
         shutil.copy2(ROOT / "installer" / name, folder / name)
     (folder / "compose.yaml").write_text("services: {}\n")
     (folder / "compose.source.yaml").write_text("services: {}\n")
@@ -83,8 +101,10 @@ def native_bundle(tmp_path, request):
     for name in ("DOCKER_HOST", "DOCKER_CONTEXT"):
         env.pop(name, None)
 
-    def run(*, stop=False, configure=False, **extra):
-        if os.name == "nt":
+    def run(*, stop=False, configure=False, empty_driver=False, **extra):
+        if empty_driver:
+            (folder / "drain.py").write_text("")
+        if request.param != "bash":
             name = "Stop-ForgeFlow.ps1" if stop else "Start-ForgeFlow.ps1"
             args = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                     "-File", str(folder / name)]
@@ -122,19 +142,20 @@ def test_native_configure_drains_before_replacing_application_services(native_bu
     process, commands = native_bundle(configure=True, FF_RUNNING="1", FF_CONFIGURED="1")
     assert process.returncode == 0, process.stderr
     stopped_api = next(i for i, cmd in enumerate(commands) if cmd[-4:] == ["stop", "-t", "-1", "api"])
-    quiesce = next(i for i, cmd in enumerate(commands) if cmd[-1:] == ["quiesce"])
-    idle = next(i for i, cmd in enumerate(commands) if "--require-idle" in cmd)
+    quiesce = next(i for i, cmd in enumerate(commands) if cmd[-3:-1] == ["python", "-c"])
     stopped_workers = next(i for i, cmd in enumerate(commands) if cmd[-4:] == ["-t", "-1", "supervisor", "docmind"])
-    assert stopped_api < quiesce < idle < stopped_workers
+    assert stopped_api < quiesce < stopped_workers
     recreate = next(cmd for cmd in commands if "--force-recreate" in cmd and "--wait" in cmd)
     assert recreate[-3:] == ["api", "supervisor", "docmind"]
 
 
-def test_native_quiesce_failure_does_not_kill_workers_or_mutate_configuration(native_bundle):
-    process, commands = native_bundle(configure=True, FF_RUNNING="1", FF_QUIESCE_FAIL="1")
+@pytest.mark.parametrize("stop", [True, False])
+@pytest.mark.parametrize("failure", [{"FF_QUIESCE_FAIL": "1"}, {"FF_DOCKER_DISCONNECT": "1"}, {"empty_driver": True}])
+def test_native_drain_failure_preserves_workers_and_configuration(native_bundle, stop, failure):
+    process, commands = native_bundle(stop=stop, configure=not stop, FF_RUNNING="1", **failure)
     assert process.returncode != 0
     assert not any("up" in cmd for cmd in commands)
-    assert not any("stop" in cmd and "supervisor" in cmd for cmd in commands)
+    assert not any("stop" in cmd and cmd[-1] != "api" for cmd in commands)
 
 
 @pytest.mark.parametrize("endpoint", ["ssh://another-machine", "tcp://127.0.0.1:2375"])
@@ -157,3 +178,31 @@ def test_native_stop_preserves_named_volumes(native_bundle):
     process, commands = native_bundle(stop=True, FF_RUNNING="1")
     assert process.returncode == 0, process.stderr
     assert commands[-1][-3:] == ["stop", "-t", "-1"]
+
+
+@pytest.mark.parametrize("quiesce,probes,result", [
+    (1, [], 1), (0, [0], 0), (0, [1, 1, 0], 0), (0, [1] * 150, 1),
+])
+def test_drain_uses_installed_idle_checks_and_fails_closed(monkeypatch, quiesce, probes, result):
+    import time
+
+    from forgeflow.local_workbench import runtime
+
+    calls = []
+    outcomes = iter([quiesce, *probes])
+
+    def installed_command(argv):
+        calls.append(argv)
+        return next(outcomes)
+
+    sleeps = []
+    monkeypatch.setattr(runtime, "main", installed_command)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    drain = runpy.run_path(str(ROOT / "installer/drain.py"))["drain"]
+    if len(probes) == 150:
+        with pytest.raises(SystemExit, match="could not be verified"):
+            drain()
+    else:
+        assert drain() == result
+    assert calls == [["quiesce"]] + [["doctor", "--require-idle"]] * len(probes)
+    assert sleeps == [2] * probes.count(1)

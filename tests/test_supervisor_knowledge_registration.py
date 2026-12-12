@@ -1,34 +1,30 @@
-"""The formal supervisor registers knowledge tools even before first retrieval."""
+"""The queue consumer registers all workbench capabilities using its own control store."""
 from __future__ import annotations
 
-import importlib.util
-import os
-from pathlib import Path
+from types import SimpleNamespace
 
-import pytest
-
-DATABASE_URL = os.environ.get("FORGEFLOW_CONTROL_DATABASE_URL", "")
-pytestmark = pytest.mark.skipif(not DATABASE_URL,
-                                reason="FORGEFLOW_CONTROL_DATABASE_URL not set")
-
-
-def _load_supervisor():
-    path = Path(__file__).resolve().parents[1] / "scripts" / "run_supervisor.py"
-    spec = importlib.util.spec_from_file_location("run_supervisor_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from forgeflow.superagent.dispatcher_cli import build_dispatcher, knowledge_toolbox
 
 
 def test_knowledge_tools_are_registered_for_a_published_corpus(tmp_path, monkeypatch):
-    monkeypatch.setenv("FORGEFLOW_CONTROL_DATABASE_URL", DATABASE_URL)
     monkeypatch.setenv("FORGEFLOW_KNOWLEDGE_ROOT", str(tmp_path))
-    # The supervisor only needs a valid semantic configuration to construct the
-    # scoped box; the published generation is resolved on each tool call.
-    monkeypatch.setattr(
-        "forgeflow.semantic.SemanticConfig.from_env",
-        classmethod(lambda cls, source=None: object()))
-    module = _load_supervisor()
-    box = module._knowledge_toolbox()
+    # The published generation is resolved on each call, so registration only
+    # needs a valid semantic configuration and the already-open dispatcher store.
+    monkeypatch.setattr("forgeflow.semantic.SemanticConfig.from_env", lambda: object())
+    store = object()
+    box = knowledge_toolbox(store)
     assert box is not None
     assert box.names == frozenset({"knowledge_search", "knowledge_read_source"})
+    assert box._store is store
+
+
+def test_one_dispatcher_services_investigation_research_and_plan_effects(monkeypatch):
+    monkeypatch.setattr("forgeflow.superagent.dispatcher_cli.resolver_from_env", lambda: None)
+    store = object()
+    dispatcher = build_dispatcher(store, adapter=object(), runner=None,
+                                  harness=SimpleNamespace(ask=lambda _: None),
+                                  pi=SimpleNamespace(ask=lambda _: None))
+    assert dispatcher.router.registry.capabilities == {"assess", "research"}
+    assert {"prepare_plan", "apply_approved_plan", "verify_execution",
+            "reconcile_execution", "launch_worker", "route_decision"} <= dispatcher.handlers.keys()
+    assert dispatcher.quotas is not None

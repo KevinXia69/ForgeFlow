@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from collections import defaultdict
 from datetime import datetime, timezone
 
 #: Every action type a recovery plan may contain.
@@ -633,6 +635,123 @@ def check_preconditions(action: dict, current: dict) -> None:
             raise PlanError("precondition_failed", f"{field}={actual!r}")
         if "gte" in condition and not (actual is not None and actual >= condition["gte"]):
             raise PlanError("precondition_failed", f"{field}={actual!r}")
+
+
+def replacement_goal(facts):
+    if any(key in facts for key in ("replacement_goal", "replacement", "replacements")):
+        # Existing replacement snapshots describe a lost purchase commitment.
+        return facts.get("replacement_goal", "commitment") or "invalid"
+    return None
+
+
+def _relation(value):
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    return value if type(value) is int and value > 0 else None
+
+
+def _day(value):
+    try:
+        return datetime.fromisoformat(str(value)).date()
+    except ValueError:
+        return None
+
+
+def _quantity(value):
+    return (type(value) in (int, float) and math.isfinite(value) and value >= 0)
+
+
+def replacement_checks(facts, actions, readback):
+    """Compare credited supply to the lost order's original, dated line quantities."""
+    goal = replacement_goal(facts)
+    if goal is None:
+        return []
+
+    def check(code, detail, passed=False):
+        return {"code": f"replacement_{goal}:{code}", "detail": detail,
+                "status": "pass" if passed else "unknown"}
+
+    order = facts.get("order") or {}
+    source = _relation(order.get("id"))
+    company = _relation(order.get("company_id"))
+    if goal not in ("commitment", "receipt") or not source or not company:
+        return [check("scope", "Original purchase commitment or goal is missing")]
+    completeness = facts.get("completeness")
+    if completeness is not None and (
+            not isinstance(completeness, dict) or completeness.get("complete") is False
+            or completeness.get("truncated") is True or completeness.get("lines_complete") is False
+            or completeness.get("query_failures") or completeness.get("missing_relations")):
+        return [check("source_lines", "The approved source snapshot is incomplete")]
+    if order.get("state") != "cancel":
+        return [check("source", "The approved snapshot did not establish a cancelled commitment")]
+    needs = defaultdict(lambda: defaultdict(float))
+    source_lines = set()
+    for row in facts.get("lines") or []:
+        if row.get("display_type") in ("line_section", "line_note") and not row.get("product_id"):
+            continue
+        product, unit = _relation(row.get("product_id")), _relation(row.get("uom_id"))
+        day = _day(row.get("date_planned") or order.get("date_planned"))
+        ordered, received = row.get("product_qty"), row.get("qty_received")
+        identifier = _relation(row.get("id"))
+        if (not all((product, unit, day, identifier)) or identifier in source_lines
+                or ("company_id" in row and _relation(row["company_id"]) != company)
+                or not _quantity(ordered) or not _quantity(received)):
+            return [check("source_lines", "Incomplete or duplicate original purchase line")]
+        source_lines.add(identifier)
+        needs[(product, unit)][day] += max(0, ordered - received)
+    if not needs:
+        return [check("source_lines", "Original purchase lines are missing")]
+
+    supply = defaultdict(lambda: defaultdict(float))
+    credited = set()
+    origin = f"purchase.order:{source}"
+    for action in actions:
+        if action["type"] != "create_purchase_order":
+            continue
+        key = f"purchase.order:new:{action['action_id']}"
+        record = readback.get(key) or {}
+        if (record.get("state") not in {"purchase", "done"}
+                or record.get("origin") != origin or record.get("company_id") != company):
+            continue
+        products = {line.get("product_id") for line in action["params"].get("lines", [])}
+        for row in record.get("replacement_lines", []):
+            identifier = _relation(row.get("id"))
+            if not identifier or identifier in credited:
+                return [check("line_binding", "Duplicate or missing replacement line identity")]
+            credited.add(identifier)
+            binding = (_relation(row.get("product_id")), _relation(row.get("uom_id")))
+            if binding not in needs or binding[0] not in products:
+                continue
+            if goal == "commitment":
+                quantity, day = row.get("product_qty"), _day(row.get("date_planned"))
+                confirmed = _day(record.get("confirmed_on"))
+                if _quantity(quantity) and day and confirmed:
+                    supply[binding][max(day, confirmed)] += quantity
+            else:
+                # Only dated, completed ERP receipts can establish on-time arrival.
+                # The line's current net received quantity also caps the credit.
+                remaining = row.get("qty_received")
+                if not _quantity(remaining):
+                    continue
+                # Retain the latest surviving units when returns cannot be matched
+                # to particular arrivals; an early return must never prove timeliness.
+                receipts = sorted(row.get("receipts") or [], key=lambda item: item["date"], reverse=True)
+                for receipt in receipts:
+                    day, quantity = _day(receipt["date"]), receipt["quantity"]
+                    if day and _quantity(quantity):
+                        amount = min(remaining, quantity)
+                        supply[binding][day] += amount
+                        remaining -= amount
+    checks = []
+    for (product, unit), schedule in sorted(needs.items()):
+        required = 0
+        for due, quantity in sorted(schedule.items()):
+            required += quantity
+            covered = sum(qty for day, qty in supply[(product, unit)].items() if day <= due)
+            checks.append(check(f"{product}:{unit}:{due.isoformat()}",
+                                f"{covered:g} of {required:g} by {due}; product {product}, UoM {unit}",
+                                covered + 1e-9 >= required) | {"due": due.isoformat()})
+    return checks
 
 
 def business_acceptance(actions, readback: dict, *, objectives: dict | None = None) -> list[dict]:

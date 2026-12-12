@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 from support.fake_odoo20 import FakeOdoo20, logic
@@ -44,6 +45,31 @@ def test_complete_execution_reaches_verified_and_preserves_native_readback():
     assert {model for model, _ in adapter.calls} >= {OPERATION, RECEIPT, "purchase.order"}
     adapter.records["purchase.order"][2]["state"] = "purchase"
     assert verifier.verify_plan(plan).status == "failed"
+
+
+def test_pre_upgrade_sync_result_requires_the_original_execution_and_latest_business_receipt():
+    adapter, plan, verifier = executed()
+    prepared = SimpleNamespace(plan_id=plan, facts={}, execution_identity="execution-test",
+                               action_ids=("a1", "a2"))
+    assert verifier.previous_execution(prepared) is None
+    checks = adapter.verify_plan(plan)["checks"]
+    adapter.records[RECEIPT][3] = {
+        "id": 3, "operation_id": 1, "company_id": [1, "Company"],
+        "state": "verified", "verified": True,
+        "readback_json": json.dumps({"checks": checks, "readback": {}})}
+    applied, verified = verifier.previous_execution(prepared)
+    assert [row["action_id"] for row in applied.actions] == ["a1", "a2"]
+    assert verified.verified and all(item.status == "pass" for item in verified.checks)
+    prepared.facts["replacement"] = {"product_id": 1}
+    original_actions, older_goal = verifier.previous_execution(prepared)
+    assert original_actions == applied and older_goal.status == "unknown"
+    assert older_goal.checks[-1].code == "replacement_goal_evidence_missing"
+    prepared.execution_identity = "later-approval"
+    assert verifier.previous_execution(prepared) is None
+    prepared.execution_identity = "execution-test"
+    adapter.records[RECEIPT][4] = {**adapter.records[RECEIPT][3], "id": 4,
+                                    "state": "unknown", "verified": False}
+    assert verifier.previous_execution(prepared) is None
 
 
 def test_duplicate_and_aggregate_receipts_cannot_hide_another_missing_operation():

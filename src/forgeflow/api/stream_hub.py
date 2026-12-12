@@ -106,10 +106,8 @@ class StreamJob:
         self._subscribers: set[queue.Queue] = set()
         self._lock = threading.Lock()
         self._persist_lock = threading.Lock()
-        self._done = False
         self._cancelled = False
         self._finished_monotonic: float | None = None
-        self._error: str | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
@@ -154,7 +152,6 @@ class StreamJob:
                 self._persist_snapshot()
             finally:
                 with self._lock:
-                    self._done = True
                     self._finished_monotonic = time.monotonic()
                     subscribers = list(self._subscribers)
                 for sink in subscribers:
@@ -174,7 +171,7 @@ class StreamJob:
                 item for item in self._events
                 if last_event_id is None or item[0] > last_event_id
             ]
-            done = self._done
+            done = self._finished_monotonic is not None
             if not done:
                 self._subscribers.add(sink)
         try:
@@ -199,7 +196,7 @@ class StreamJob:
         finally:
             with self._lock:
                 self._subscribers.discard(sink)
-                orphaned = not self._subscribers and not self._done and not self._cancelled
+                orphaned = not self._subscribers and self._finished_monotonic is None
             if orphaned:
                 self._arm_orphan_timer()
 
@@ -223,7 +220,6 @@ class StreamJob:
         job._cancelled = record.get("status") == "cancelled"
         if job._cancelled:
             job._events.clear()
-        job._done = True
         updated = record.get("updated_at")
         if isinstance(updated, (int, float)) and not isinstance(updated, bool):
             job._finished_monotonic = time.monotonic() - max(0.0, time.time() - float(updated))
@@ -233,8 +229,7 @@ class StreamJob:
 
     @property
     def done(self) -> bool:
-        with self._lock:
-            return self._done
+        return self.finished_at is not None
 
     @property
     def finished_at(self) -> float | None:
@@ -242,16 +237,21 @@ class StreamJob:
             return self._finished_monotonic
 
     @property
-    def busy(self) -> bool:
-        """True while this turn still owns a producer execution slot."""
-        with self._lock:
-            done = self._done
-        return not done or self._thread.is_alive()
-
-    @property
     def cancelled(self) -> bool:
         with self._lock:
             return self._cancelled
+
+    @property
+    def busy(self) -> bool:
+        return self.idle_since is None
+
+    @property
+    def idle_since(self) -> float | None:
+        """Only jobs whose producer has exited can be evicted or expire."""
+        with self._lock:
+            if self._thread.is_alive():
+                return None
+            return self._finished_monotonic
 
     ORPHAN_GRACE = 15.0
 
@@ -273,7 +273,7 @@ class StreamJob:
 
     def _cancel_if_still_orphaned(self) -> None:
         with self._lock:
-            if self._subscribers or self._done or self._cancelled:
+            if self._subscribers or self._finished_monotonic is not None:
                 return
         self.cancel()
 
@@ -281,7 +281,6 @@ class StreamJob:
         """Revoke cached and future output when an authorization scope changes."""
         with self._lock:
             self._cancelled = True
-            self._done = True
             self._finished_monotonic = self._finished_monotonic or time.monotonic()
             self._events.clear()
             subscribers = list(self._subscribers)
@@ -300,7 +299,6 @@ class AssistantStreamHub:
         if max_jobs < 1:
             raise ValueError("max_jobs must be positive")
         self._jobs: dict[str, StreamJob] = {}
-        self._finished_at: dict[str, float] = {}
         self._retention = retention_seconds
         self._max_jobs = max_jobs
         self._journal = journal
@@ -315,7 +313,6 @@ class AssistantStreamHub:
     def start(self, key: str, producer_factory, *, request_hash=None, on_cancel=None,
               reuse_completed=False, metadata=None, on_create=None) -> StreamJob:
         with self._lock:
-            now = time.monotonic()
             active = self._jobs.get(key)
             if active is not None and active.cancelled:
                 if active.request_hash != request_hash:
@@ -337,11 +334,10 @@ class AssistantStreamHub:
                     # An explicit turn id is allowed to recover a completed
                     # turn. A legacy no-turn-id repeat must recompute.
                     return StreamJob.from_journal(record, on_finish=self._save_snapshot)
-            self._ensure_capacity_locked(now)
+            self._ensure_capacity_locked()
             job = StreamJob(key, producer_factory(), request_hash=request_hash, on_cancel=on_cancel,
                             on_finish=self._save_snapshot, metadata=metadata)
             self._jobs[key] = job
-            self._finished_at.pop(key, None)
             if on_create is not None:
                 try:
                     # The creation callback commits turn-scoped state before a
@@ -353,28 +349,15 @@ class AssistantStreamHub:
             job.start()
             return job
 
-    def _evict_finished_locked(self, now: float) -> bool:
-        finished = [
-            (key, job) for key, job in self._jobs.items()
-            if job.done and not job.busy
-        ]
-        if not finished:
-            return False
-        key, _job = min(
-            finished,
-            key=lambda item: item[1].finished_at
-            if item[1].finished_at is not None else self._finished_at.get(item[0], now))
-        self._jobs.pop(key, None)
-        self._finished_at.pop(key, None)
-        return True
-
-    def _ensure_capacity_locked(self, now: float) -> None:
-        # A cancelled job still owns its producer thread until the provider
-        # request actually ends; it must continue to consume an execution slot.
-        if sum(1 for job in self._jobs.values() if job.busy) >= self._max_jobs:
+    def _ensure_capacity_locked(self) -> None:
+        if len(self._jobs) < self._max_jobs:
+            return
+        idle = ((finished, key) for key, job in self._jobs.items()
+                if (finished := job.idle_since) is not None)
+        oldest = min(idle, key=lambda item: item[0], default=None)
+        if oldest is None:
             raise StreamCapacityError("stream_capacity")
-        if len(self._jobs) >= self._max_jobs and not self._evict_finished_locked(now):
-            raise StreamCapacityError("stream_capacity")
+        del self._jobs[oldest[1]]
 
     def get(self, key: str, last_event_id: int | None = None) -> StreamJob | None:
         with self._lock:
@@ -384,17 +367,11 @@ class AssistantStreamHub:
                 record = self._journal.load(key)
                 if record is not None and record.get("status") in {"complete", "cancelled"}:
                     try:
-                        self._ensure_capacity_locked(time.monotonic())
+                        self._ensure_capacity_locked()
                     except StreamCapacityError:
                         return None
                     job = StreamJob.from_journal(record, on_finish=self._save_snapshot)
                     self._jobs[key] = job
-                    updated = record.get("updated_at")
-                    if isinstance(updated, (int, float)) and not isinstance(updated, bool):
-                        age = max(0.0, time.time() - float(updated))
-                    else:
-                        age = 0.0
-                    self._finished_at[key] = time.monotonic() - age
             return job
 
     def _purge_locked(self) -> None:
@@ -402,21 +379,13 @@ class AssistantStreamHub:
         if self._journal is not None:
             self._journal.purge()
         for key, job in list(self._jobs.items()):
-            if not job.done or job.busy:
-                continue
-            finished = job.finished_at
-            if finished is None:
-                finished = self._finished_at.setdefault(key, now)
-            else:
-                self._finished_at[key] = finished
-            if now - finished > self._retention:
-                self._jobs.pop(key, None)
-                self._finished_at.pop(key, None)
+            finished = job.idle_since
+            if finished is not None and now - finished > self._retention:
+                del self._jobs[key]
 
     def forget(self, key: str) -> None:
         with self._lock:
             job = self._jobs.pop(key, None)
-            self._finished_at.pop(key, None)
         if job is not None:
             job.cancel()
 
@@ -433,13 +402,12 @@ class AssistantStreamHub:
                 job.cancel()
                 return True
             try:
-                self._ensure_capacity_locked(time.monotonic())
+                self._ensure_capacity_locked()
             except StreamCapacityError:
                 return False
             # Remember an early Stop even if its start request is in flight.
             job = StreamJob(key, (), on_finish=self._save_snapshot)
             self._jobs[key] = job
-            self._finished_at.pop(key, None)
         job.cancel()
         return True
 

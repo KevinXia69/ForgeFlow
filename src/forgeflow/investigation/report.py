@@ -70,7 +70,7 @@ def trusted_summary(state: dict, review: dict | None = None, *, store: Path | No
               "model_explanation_authoritative": False}
     if review is None:
         return result
-    from forgeflow.recovery.service import ARTIFACTS
+    from forgeflow.recovery.artifacts import ARTIFACTS
     if store is None:
         raise ValueError("prepared_artifacts_required")
     directory = Path(store) / review["plan_id"]

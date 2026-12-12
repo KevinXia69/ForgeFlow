@@ -96,6 +96,22 @@ def test_moved_commitment_date_reports_the_shift() -> None:
     assert events[0].goal_kind == "commitment_date_changed"
 
 
+def test_new_confirmation_identifies_a_recancellation_between_two_polls():
+    adapter = FakeAdapter([dict(_order(), date_approve="2026-12-01 10:00:00")])
+    source = OdooPurchaseSource(adapter)
+    source.scan()
+    adapter.orders[0]["state"] = "cancel"
+    first, = source.scan()
+    # Editing a cancelled order is not a new commitment.
+    adapter.orders[0]["write_date"] = "2026-12-02 10:00:00"
+    assert source.scan() == []
+    adapter.orders[0]["date_approve"] = "2026-12-03 10:00:00"
+    second, = source.scan()
+    assert second.condition == first.condition == "supply_cancelled"
+    assert second.external_event_id != first.external_event_id and second.facts["cycle"] == 2
+    assert source.scan() == []
+
+
 def test_past_due_without_receipt_is_an_exception_but_received_is_not() -> None:
     late = FakeAdapter([_order(date_planned=_past(3))], _lines(received=0.0))
     source = OdooPurchaseSource(late)

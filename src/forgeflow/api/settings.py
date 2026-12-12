@@ -13,9 +13,13 @@ from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
 
+from ..model_providers import PROVIDER_PRESETS
+
 DATA_ROOT_KEY = "FORGEFLOW_DATA_ROOT"
 SECRET_KEY = "FORGEFLOW_SESSION_SECRET"
 INVITE_KEY = "FORGEFLOW_INVITE_CODES"
+LOCAL_OPERATOR_KEY = "FORGEFLOW_LOCAL_OPERATOR_PRINCIPAL"
+DEMO_OPERATOR_KEY = "FORGEFLOW_DEMO_OPERATOR_PRINCIPAL"
 TTL_KEY = "FORGEFLOW_SESSION_TTL_SEC"
 SECURE_KEY = "FORGEFLOW_SECURE_COOKIE"
 APPROVALS_KEY = "FORGEFLOW_APPROVALS_ROOT"
@@ -69,6 +73,9 @@ class Settings:
     trusted_hosts: tuple[str, ...] = ()
     environment_generation: str | None = None
     review_model_hosts: tuple[str, ...] = ()
+    local_operator: str = ""
+    demo_operator: str = ""
+    demo_tenant: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_root", Path(self.data_root).expanduser())
@@ -86,8 +93,12 @@ class Settings:
             raise ValueError(f"{REVIEW_MODEL_HOSTS_KEY} must contain exact hostnames or IPs.")
         if not isinstance(self.session_secret, str) or len(self.session_secret) < MIN_SECRET_LEN:
             raise ValueError(f"{SECRET_KEY} must be set to at least {MIN_SECRET_LEN} characters.")
-        if not self.invite_codes:
-            raise ValueError(f"{INVITE_KEY} must contain at least one invite code.")
+        if self.local_operator and (self.deployment != "local" or
+                not re.fullmatch(r"[0-9a-f]{26}", self.local_operator)):
+            raise ValueError(f"{LOCAL_OPERATOR_KEY} requires a local operator principal.")
+        if self.demo_operator and (self.deployment != "hosted" or not self.demo_tenant or
+                not re.fullmatch(r"[0-9a-f]{26}", self.demo_operator)):
+            raise ValueError(f"{DEMO_OPERATOR_KEY} requires a hosted demo operator and tenant.")
         if not all(
             isinstance(code, str) and len(code) >= MIN_INVITE_LEN
             for code in self.invite_codes
@@ -137,7 +148,6 @@ class Settings:
             return False
         allowed_hosts = self.review_model_hosts
         if self.deployment == "hosted":
-            from forgeflow.local_workbench.providers import PROVIDER_PRESETS
             official = tuple({urlsplit(url).hostname for preset in PROVIDER_PRESETS.values()
                               for url in preset["endpoints"].values() if url.startswith("https://")})
             if host.lower() in official and port in (None, 443):
@@ -202,6 +212,9 @@ def create_settings(env: Mapping[str, str] | None = None) -> Settings:
     return Settings(
         session_secret=source.get(SECRET_KEY, "").strip(),
         invite_codes=codes,
+        local_operator=source.get(LOCAL_OPERATOR_KEY, "").strip(),
+        demo_operator=source.get(DEMO_OPERATOR_KEY, "").strip(),
+        demo_tenant=source.get("FORGEFLOW_CONTROL_TENANT_ID", "").strip(),
         data_root=Path(source.get(DATA_ROOT_KEY, "").strip() or "./runs"),
         session_ttl_sec=ttl,
         secure_cookie=secure,

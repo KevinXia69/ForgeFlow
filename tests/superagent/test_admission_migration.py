@@ -5,6 +5,7 @@ The normal offline suite may omit this dedicated integration database.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from uuid import uuid4
@@ -129,11 +130,15 @@ def test_repairs_eleven_old_merges_without_replaying_any_business(legacy_store):
         admit(store, 6)
     before, sequences = snapshot(store)
     old_constraints = constraints(store)
-    assert migrate(store) == [24]
+    assert migrate(store) == [24, 25, 26, 27]
     after, new_sequences = snapshot(store)
-    changed = {"control_trigger_admissions", "control_schema_migrations"}
-    assert set(after) == set(before) | {"control_trigger_admission_repairs"}
+    changed = {"control_trigger_admissions", "control_schema_migrations", "control_tickets"}
+    assert set(after) == set(before) | {"control_trigger_admission_repairs",
+                                        "control_source_pending_events"}
+    assert not after["control_source_pending_events"]
     assert all(after[name] == value for name, value in before.items() if name not in changed)
+    assert [json.loads(row) for row in after["control_tickets"]] == [
+        {**json.loads(row), "cancellation_key": None} for row in before["control_tickets"]]
     assert new_sequences == sequences
     assert len(after["control_trigger_admissions"]) == 17
     assert len(after["control_trigger_admission_repairs"]) == 11
@@ -170,7 +175,7 @@ def test_repairs_eleven_old_merges_without_replaying_any_business(legacy_store):
 
 def test_fresh_install_and_future_merges_keep_every_mapping(legacy_store):
     store, _ = legacy_store
-    assert migrate(store) == [24]
+    assert migrate(store) == [24, 25, 26, 27]
     first = admit(store, 0)
     merged = [admit(store, n) for n in (1, 2, 3)]
     assert all(item.attached and item.ticket_id == first.ticket_id for item in merged)
@@ -181,6 +186,34 @@ def test_fresh_install_and_future_merges_keep_every_mapping(legacy_store):
     assert all(admit(store, n).duplicate for n in range(4))
     assert snapshot(store) == before
     assert not before[0]["control_trigger_admission_repairs"]
+
+
+def test_current_legacy_source_cancellation_is_adopted_without_replaying_work(legacy_store):
+    from forgeflow.superagent.sources import admit_purchase_cancellation
+
+    store, _ = legacy_store
+    order = {"id": 7, "company_id": [3, "Company"], "state": "cancel"}
+    current = {"state": "cancel", "ordered": 0}
+    original = ControlEngine(store).admit_trigger(
+        CTX, source_id="odoo20.purchase_order", external_event_id="purchase:7:supply_cancelled:abc",
+        payload_hash="a" * 64, object_ref="purchase.order:7", goal="Recover supply",
+        goal_kind="supply_cancelled", initial_effect_kind="launch_worker",
+        initial_payload={"input": {"facts": {"purchase_order": order, "current": current}}})
+    ControlEngine(store).cancel_ticket(CTX, ticket_id=original.ticket_id)
+    with store.transaction() as cursor:
+        cursor.execute("INSERT INTO control_source_state(tenant_id,source_id,state) "
+                       "VALUES (%s,'odoo20.purchase_order:7',%s)",
+                       (CTX.tenant_id, Jsonb({"current": current})))
+    effects = snapshot(store)[0]["control_effects"]
+    assert migrate(store) == [24, 25, 26, 27]
+    assert [json.loads(row) for row in snapshot(store)[0]["control_effects"]] == [
+        {**json.loads(row), "worker_binding": None} for row in effects]
+    requested = admit_purchase_cancellation(
+        ControlEngine(store), CTX, order=order, reason="Follow up the cancellation")
+    assert requested.ticket_id == original.ticket_id
+    assert ControlEngine(store).get_ticket(CTX, original.ticket_id)["state"] == "cancelled"
+    with store.transaction() as cursor:
+        assert cursor.execute("SELECT count(*) AS n FROM control_effects").fetchone()["n"] == 1
 
 
 @pytest.mark.parametrize("damage", [

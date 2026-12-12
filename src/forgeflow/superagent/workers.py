@@ -23,31 +23,15 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from .contracts import EffectKind, RouterDecision
-from .identity import TenantContext, ToolScope
+from .contracts import EffectKind, RouterDecision, WorkerCancelled, WorkerError
+from .identity import ObjectScope, TenantContext, ToolScope
 from .store import ControlStore
-
-
-def specs_for(names):
-    from .tools import specs_for as _specs_for
-
-    return _specs_for(names)
+from .tools import specs_for
 
 #: A worker may not spend more than this many model turns on one assignment.
 MAX_TOOL_STEPS = 8
 #: Unknown tool names are a protocol error, never passed to a provider.
 MAX_REPORT_FINDINGS = 200
-
-
-class WorkerError(RuntimeError):
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
-
-
-class WorkerCancelled(WorkerError):
-    def __init__(self, code: str = "worker_cancelled") -> None:
-        super().__init__(code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,9 +56,20 @@ class WorkerRequest:
     tools: tuple[str, ...] = ()
     inputs: tuple[dict[str, Any], ...] = ()
     principal_id: str | None = None
+    #: Supplied by the host, never decoded from the task input. None leaves
+    #: direct callers' existing restrictions in place. An empty scope denies all.
+    object_scope: ObjectScope | None = None
+    should_stop: Callable[[], bool] | None = None
+    authorize_tool: Callable[[str], None] | None = None
+    knowledge_scopes: frozenset[str] | None = None
 
     def with_assignment(self, assignment_id: str) -> "WorkerRequest":
         return replace(self, assignment_id=assignment_id)
+
+    def check_active(self, worker_stop: Callable[[], bool] | None = None) -> None:
+        if ((worker_stop is not None and worker_stop())
+                or (self.should_stop is not None and self.should_stop())):
+            raise WorkerCancelled()
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +124,7 @@ class CallableWorker:
         self._run = run
 
     def run(self, request: WorkerRequest) -> WorkerResult:
+        request.check_active()
         return self._run(request)
 
 
@@ -283,6 +279,7 @@ class StructuredModelWorker:
         )
 
     def run(self, request: WorkerRequest) -> WorkerResult:
+        request.check_active()
         try:
             reply = self._runner.complete(self._prompt(request),
                                           run_token=request.run_token)
@@ -346,7 +343,7 @@ class ToolLoopWorker:
         self._specs = (tuple(tool_specs) if tool_specs is not None
                        else specs_for(tools.names))
         self.max_steps = int(max_steps)
-        self._should_stop = should_stop or (lambda: False)
+        self._should_stop = should_stop
         self._quotas = quotas
 
     # -- prompt construction -------------------------------------------------
@@ -402,14 +399,14 @@ class ToolLoopWorker:
             budget_tokens=max(1, request.budget_tokens),
             expires_at=0.0,
             run_token=request.run_token or request.assignment_id,
+            knowledge_scopes=request.knowledge_scopes,
         )
         transcript: list[dict] = []
         usage: dict[str, Any] = {"tokens": 0, "prompt_tokens": 0, "completion_tokens": 0}
         usage_complete = True
         evidence: list[dict] = []
         for step in range(self.max_steps):
-            if self._should_stop():
-                raise WorkerCancelled()
+            request.check_active(self._should_stop)
             prompt = self._system(
                 request, scope, final_turn=step == self.max_steps - 1
             ) + "\nConversation so far:\n" + json.dumps(
@@ -434,6 +431,13 @@ class ToolLoopWorker:
             tool, arguments = action["tool"], action.get("arguments") or {}
             if tool not in self._tools.names:
                 raise WorkerError(f"tool_unavailable:{tool}")
+            request.check_active(self._should_stop)
+            if not scope.permits(tool):
+                return _tool_denied(f"tool_not_permitted:{tool}", usage, usage_complete)
+            # Host denials are terminal. Check before consuming quota and keep
+            # them outside the recoverable tool-argument error handler.
+            if request.authorize_tool is not None:
+                request.authorize_tool(tool)
             if self._quotas is not None:
                 kinds = ["tool_calls"]
                 if "search" in tool.lower():
@@ -448,10 +452,10 @@ class ToolLoopWorker:
                                         "question": ("The tenant or global tool/search "
                                                      "quota is exhausted.")},),
                             usage=usage, usage_complete=usage_complete)
-            if self._should_stop():
-                raise WorkerCancelled()
             try:
                 observation = self._tools.call(tool, arguments, scope=scope)
+            except WorkerCancelled:
+                raise
             except WorkerError as error:
                 # A *permission* denial is a terminal authorization result and must
                 # not be retried with different arguments.  A malformed argument is
@@ -466,11 +470,7 @@ class ToolLoopWorker:
                                                  "arguments were malformed. Correct the "
                                                  "arguments and retry once.")}})
                     continue
-                return WorkerResult("failed", f"tool_denied:{error.code}",
-                                    unknowns=(f"tool denied: {error.code}",),
-                                    usage=usage, usage_complete=usage_complete)
-            if tool not in scope.allowed_tools:
-                raise WorkerError(f"tool_not_permitted:{tool}")
+                return _tool_denied(error.code, usage, usage_complete)
             evidence.append(_evidence_from(tool, observation))
             transcript.append({"step": step, "tool": tool, "arguments": arguments,
                                "why": str(action.get("why", ""))[:400],
@@ -480,6 +480,12 @@ class ToolLoopWorker:
             "investigation_step_limit_reached",
             unknowns=("the investigation did not converge inside its step budget",),
             usage=usage, usage_complete=usage_complete)
+
+
+def _tool_denied(code: str, usage: dict, usage_complete: bool) -> WorkerResult:
+    return WorkerResult("failed", f"tool_denied:{code}",
+                        unknowns=(f"tool denied: {code}",),
+                        usage=usage, usage_complete=usage_complete)
 
 
 def _evidence_from(tool: str, observation: dict) -> dict:
@@ -500,12 +506,13 @@ def _evidence_from(tool: str, observation: dict) -> dict:
     return reference
 
 
-def _scope_for(request: WorkerRequest):
-    from .identity import ObjectScope
-
-    if request.object_ref:
-        return ObjectScope.of({request.object_ref})
-    return ObjectScope.all_objects()
+def _scope_for(request: WorkerRequest) -> ObjectScope:
+    scope = request.object_scope if request.object_scope is not None else ObjectScope.all_objects()
+    if not request.object_ref:
+        return scope
+    if not scope.contains(request.object_ref):
+        return ObjectScope.none()
+    return ObjectScope.of({request.object_ref})
 
 
 def _merge_usage(total: dict, extra: dict | None) -> tuple[dict, bool]:

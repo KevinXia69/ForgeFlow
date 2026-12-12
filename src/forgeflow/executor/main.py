@@ -24,6 +24,7 @@ from typing import Any
 
 from forgeflow.executor.daemon import ExecutorServer, Handlers
 from forgeflow.executor.handlers import RecoveryHandlers
+from forgeflow.odoo_credentials import read_key_text
 
 _PATH_FLAGS = (
     ("--socket", "socket"),
@@ -132,31 +133,6 @@ def read_investigation_event(path: Path | None) -> dict[str, str]:
         raise RuntimeError("investigation_event_untrusted") from None
     finally:
         os.close(fd)
-
-
-def read_key_text(path: Path) -> str:
-    """Read the Odoo write key without following links or exposing its bytes."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        raise RuntimeError("key_not_readable") from None
-    try:
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o400:
-                raise RuntimeError("key_not_readable")
-            raw = os.read(fd, info.st_size + 1)
-        except OSError:
-            raise RuntimeError("key_not_readable") from None
-    finally:
-        os.close(fd)
-    if len(raw) != info.st_size:
-        raise RuntimeError("key_not_readable")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise RuntimeError("key_not_readable") from None
-    return text[:-1] if text.endswith("\n") else text
 
 
 def connection_factory(config: ExecutorConfig) -> Callable[[], object]:

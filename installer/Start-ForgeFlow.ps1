@@ -20,41 +20,55 @@ if (-not $endpoint) { $endpoint = Invoke-Docker @('context','inspect','--format'
 if ($endpoint -notmatch '^(unix|npipe)://') { throw 'Select a local Docker context first. Remote endpoints are not supported.' }
 $osType = Invoke-Docker @('info','--format','{{.OSType}}')
 if ($osType -ne 'linux') { throw 'Start Docker Desktop and select Linux containers.' }
+$script:ComposeBase = 'compose.yaml'
 $script:ComposeExtra = @()
-function Invoke-Compose([string[]]$Arguments, [switch]$AllowFailure) {
-    $common = @('-p','forgeflow-local','-f','compose.yaml') + $script:ComposeExtra
-    if ($script:ComposePlugin) { $output = & docker compose @common @Arguments }
-    else { $output = & docker-compose @common @Arguments }
+$sourceBuild = -not (Test-Path 'compose.yaml') -and (Test-Path '../deploy/workbench/compose.yaml')
+if ($sourceBuild) {
+    $script:ComposeBase = '../deploy/workbench/compose.yaml'
+    $script:ComposeExtra = @('-f','../deploy/workbench/compose.source.yaml')
+} elseif ((Test-Path 'source' -PathType Container) -and (Test-Path 'release.json')) {
+    $sourceBuild = -not (Get-Content -Raw -LiteralPath 'release.json' | ConvertFrom-Json).app_image
+    if ($sourceBuild) { $script:ComposeExtra = @('-f','compose.source.yaml') }
+}
+function Invoke-Compose([string[]]$Arguments, [switch]$AllowFailure, [string]$InputFile) {
+    $common = @('-p','forgeflow-local','-f',$script:ComposeBase) + $script:ComposeExtra
+    $engine = 'docker-compose'
+    if ($script:ComposePlugin) { $engine = 'docker'; $common = @('compose') + $common }
+    if ($InputFile) { (Get-Content -Raw -LiteralPath $InputFile) | & $engine @common @Arguments }
+    else { & $engine @common @Arguments }
     if ($LASTEXITCODE -ne 0 -and -not $AllowFailure) { throw 'Compose command failed. Configuration and local data are preserved.' }
-    return $output
 }
 function Open-LocalUrl([string]$Url) {
     if ($NoOpen) { Write-Host $Url } else { Start-Process $Url }
 }
 $running = Invoke-Compose @('ps','--status','running','--services')
-if (-not $Configure -and $running -contains 'api') {
+$currentImages = $true
+if ($sourceBuild) {
+    Invoke-Compose @('build','setup','odoo-init') | Out-Host
+    foreach ($service in @('api','odoo')) {
+        $image = if ($service -eq 'odoo') { 'forgeflow-workbench-odoo:source' } else { 'forgeflow-workbench:source' }
+        $container = Invoke-Compose @('ps','-q',$service)
+        if (-not $container -or (Invoke-Docker @('inspect','--format','{{.Image}}',$container)) -ne (Invoke-Docker @('image','inspect','--format','{{.Id}}',$image))) { $currentImages = $false }
+    }
+}
+if (-not $Configure -and $currentImages -and $running -contains 'api') {
     Invoke-Compose @('exec','-T','api','python','-m','forgeflow.local_workbench.runtime','doctor') | Out-Host
     Write-Host 'ForgeFlow is already running. To install a new version, safely stop it first.'
     Open-LocalUrl 'http://127.0.0.1:17800/app/'
     exit 0
 }
-if ($Configure) {
+if ($Configure -or ($sourceBuild -and -not $currentImages -and $running)) {
     $running = Invoke-Compose @('ps','--status','running','--services')
     if ($running -contains 'api') { Invoke-Compose @('stop','-t','-1','api') | Out-Host }
     if ($running -contains 'supervisor') {
-        Invoke-Compose @('exec','-T','supervisor','python','-m','forgeflow.local_workbench.runtime','quiesce') | Out-Host
-        $idle = $false
-        for ($attempt = 0; $attempt -lt 150; $attempt++) {
-            Invoke-Compose -Arguments @('exec','-T','supervisor','python','-m','forgeflow.local_workbench.runtime','doctor','--require-idle') -AllowFailure | Out-Host
-            if ($LASTEXITCODE -eq 0) { $idle = $true; break }
-            Start-Sleep -Seconds 2
-        }
-        if (-not $idle) { throw 'Background work is active. Admission remains paused; no worker was killed. Retry after it finishes.' }
+        # Only the drain helper may report success. Empty or truncated stdin must fail closed.
+        # Let Python decode source bytes, including Windows PowerShell's UTF-8 BOM.
+        Invoke-Compose -Arguments @('exec','-T','supervisor','python','-c','import sys; exec(sys.stdin.buffer.read()); sys.exit(1)') -InputFile 'drain.py' | Out-Host
     }
     Invoke-Compose @('stop','-t','-1','supervisor','docmind') | Out-Host
 }
-Invoke-Compose -Arguments @('pull','setup','odoo-init') -AllowFailure | Out-Host
-if ($LASTEXITCODE -ne 0) {
+if (-not $sourceBuild) { Invoke-Compose -Arguments @('pull','setup','odoo-init') -AllowFailure | Out-Host }
+if (-not $sourceBuild -and $LASTEXITCODE -ne 0) {
     if (-not (Test-Path 'compose.source.yaml') -or -not (Test-Path 'source' -PathType Container)) { throw 'Image download failed. Download the complete release bundle to use its source fallback.' }
     Write-Host 'Prebuilt images are unavailable. Building the bundled source locally; base images still require internet access.'
     $script:ComposeExtra = @('-f','compose.source.yaml')
@@ -86,5 +100,5 @@ if ($Configure) { Invoke-Compose @('up','-d','--wait','--wait-timeout','900','--
 else { Invoke-Compose @('up','-d','--wait','--wait-timeout','900') | Out-Host }
 Invoke-Compose @('exec','-T','supervisor','python','-m','forgeflow.local_workbench.runtime','resume-admission') | Out-Host
 Invoke-Compose @('stop','setup') | Out-Host
-Write-Host 'ForgeFlow is ready. Use the invite code shown by setup. Stop scripts preserve your data.'
+Write-Host 'ForgeFlow is ready. Open the workbench directly in your browser. Stop scripts preserve your data.'
 Open-LocalUrl 'http://127.0.0.1:17800/app/'

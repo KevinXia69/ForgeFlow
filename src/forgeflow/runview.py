@@ -26,7 +26,8 @@ from typing import Any
 
 from .config import EXECUTION_GUIDANCE_PROFILES
 from .recovery_evidence import execution_projection
-from .runner import PLANNER_PROFILES, rule_projection, summarize_run
+from .reward import rule_projection
+from .runner import PLANNER_PROFILES, summarize_run
 
 SCHEMA_VERSION = 1
 KIND = "forgeflow.run_view"

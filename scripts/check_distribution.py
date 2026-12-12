@@ -26,6 +26,8 @@ REQUIRED = (
     "src/forgeflow/api/dsh_environment.py", "src/forgeflow/api/dsh_sdk.py",
     "src/forgeflow/api/reference_facts.py", "src/forgeflow/knowledge/reference_facts.py",
     "src/forgeflow/knowledge/reference_pack.py", "src/forgeflow/semantic/config.py",
+    "src/forgeflow/control/store.py", "src/forgeflow/control/bindings.py",
+    "src/forgeflow/api/dsh_config.py", "src/forgeflow/api/dsh_reply.py", "src/forgeflow/api/dsh_types.py",
     "src/forgeflow/superagent/store.py", "src/forgeflow/superagent/supervisor.py",
     "src/forgeflow/integrations/odoo20/verifier.py", "src/forgeflow/planning/multi_bom.py",
     "scripts/setup_dsh_harness.py", "scripts/assistant_mcp.py",
@@ -37,6 +39,8 @@ REQUIRED = (
     "tests/integrations/workbench_recovery_probe.py", "tests/fixtures/workbench_embedding_provider.py",
     "deploy/vps/dsh/package-lock.json", "deploy/pandoc-reference.docx",
     "migrations/control/001_control.sql", "migrations/control/024_trigger_admission_cardinality.sql",
+    "migrations/control/025_source_pending_events.sql", "migrations/control/026_purchase_cancellation.sql",
+    "migrations/control/027_worker_binding.sql",
     "odoo-addons/forgeflow_general/__manifest__.py",
     "odoo-addons/forgeflow_general/models/approval_delegation.py",
     "odoo-addons/forgeflow_general/models/authorization.py",
@@ -44,7 +48,7 @@ REQUIRED = (
     "odoo-addons/forgeflow_general/security/forgeflow_security.xml",
     "web/package.json", "web/package-lock.json", "web/vite.config.ts",
     "web/index.html", "web/tsconfig.json", "web/src/main.tsx",
-    "web/src/historicalDemo.json", "web/src/PrivateMarkdown.tsx",
+    "web/src/historicalDemo.json", "web/src/shared/PrivateMarkdown.tsx",
     "docs/en/product-guide.md", "docs/en/technical-guide.md",
     "docs/en/workbench-guide.md", "docs/en/current-capabilities.md",
     "src/forgeflow/local_workbench/setup.py", "src/forgeflow/local_workbench/config.py",
@@ -52,7 +56,7 @@ REQUIRED = (
     "deploy/workbench/Dockerfile.app", "deploy/workbench/Dockerfile.odoo",
     "deploy/workbench/odoo_init.py", "deploy/workbench/odoo_bootstrap.py",
     "deploy/workbench/requirements.lock", "deploy/workbench/compose.yaml",
-    "deploy/workbench/compose.source.yaml", "installer/start.sh", "installer/stop.sh",
+    "deploy/workbench/compose.source.yaml", "installer/start.sh", "installer/stop.sh", "installer/drain.py",
     "installer/Start-ForgeFlow.command", "installer/Start-ForgeFlow.cmd",
     "installer/Start-ForgeFlow.ps1", "installer/Stop-ForgeFlow.cmd", "installer/Stop-ForgeFlow.ps1",
     "README.md", "README.zh-CN.md", "docs/LOCAL_INSTALL.md",
@@ -337,13 +341,19 @@ def check_build_inputs(root: Path) -> list[Finding]:
 def check_web_and_addon(root: Path) -> list[Finding]:
     findings = []
     imports = re.compile(
-        r"\b(?:from\s*|import\s*\(?\s*)[\"'](?P<path>\.[^\"']+)[\"']")
+        r"\b(?:from\s*|import\s*\(?\s*)[\"'](?P<path>(?:\.|@workbench/|@forgeflow/workbench-ui/)[^\"']+)[\"']")
     for path in sorted((root / "web/src").rglob("*")):
         if path.suffix not in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".css"}:
             continue
         text = path.read_text(encoding="utf-8")
         for match in imports.finditer(text):
-            target = path.parent / match["path"].split("?", 1)[0]
+            dependency = match["path"].split("?", 1)[0]
+            if dependency.startswith("@workbench/"):
+                target = root / "web/src" / dependency.removeprefix("@workbench/")
+            elif dependency.startswith("@forgeflow/workbench-ui/"):
+                target = root / "web/src/shared" / dependency.removeprefix("@forgeflow/workbench-ui/")
+            else:
+                target = path.parent / dependency
             candidates = [target] + [Path(str(target) + ext) for ext in (".ts", ".tsx", ".js", ".json")]
             candidates += [target / ("index" + ext) for ext in (".ts", ".tsx", ".js")]
             if not any(candidate.is_file() and not candidate.is_symlink() for candidate in candidates):

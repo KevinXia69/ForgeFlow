@@ -6,7 +6,7 @@ from typing import Any
 
 from forgeflow.contract import check_request
 from forgeflow.investigation.event import bind_event
-from forgeflow.investigation.sources import collect_pages
+from forgeflow.investigation.sources import related
 from forgeflow.planning.live import LiveInputError, validate_request
 from forgeflow.recovery.storage import digest
 
@@ -48,10 +48,6 @@ def _fields(request: dict) -> dict[str, tuple[Any, str, str, str | None]]:
         result[f"sales_order_budget_caps.{identity}"] = (
             request["sales_order_budget_caps"][str(identity)], "order_policy", "budget_cap", str(identity))
     return result
-
-
-def related(source, entity: str, identity: str) -> list[dict]:
-    return collect_pages(source, "relations", {"entity": entity, "id": identity})
 
 
 def supply_products(source, target, remember):

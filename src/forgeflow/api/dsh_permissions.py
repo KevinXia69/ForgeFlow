@@ -10,6 +10,9 @@ from pathlib import Path
 
 import yaml
 
+from .dsh_environment import share_scoped_patch
+from .dsh_types import DshUnavailable
+
 DISABLED_TOOLS = (
     "tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "tool-skill",
     "tool-working-directory", "tool-jobs", "tool-subagent-control",
@@ -165,8 +168,6 @@ def _model_profile(settings) -> tuple[str, dict]:
 
 def bind_model_harness(harness, settings):
     """Clone an already-authorized scope; keys exist only in this object's memory."""
-    from .dsh_environment import share_scoped_patch
-    from .dsh_harness import DshUnavailable
 
     if not hasattr(harness, "evidence_path") or not hasattr(harness, "_composition_source"):
         raise DshUnavailable("dsh_model_requires_evidence_scope")

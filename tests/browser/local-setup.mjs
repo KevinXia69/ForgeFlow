@@ -87,7 +87,8 @@ try {
   assert.equal(config.model_connection.preset, profile);
   assert.equal(config.env.FORGEFLOW_CHAT_API_KEY, 'chat-synthetic-12345');
   if (profile === 'google') assert.equal(config.model_connection.catalog_native, true);
-  assert.equal(await page.locator('#invite').textContent(), config.env.FORGEFLOW_INVITE_CODES);
+  assert.equal(await page.locator('#done a').getAttribute('href'), 'http://127.0.0.1:17800/app/');
+  assert.equal(config.env.FORGEFLOW_INVITE_CODES, undefined);
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   assert.equal(await page.locator('#model_api_key').inputValue(), '');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
@@ -100,7 +101,7 @@ try {
   }, new URL(url).hash.slice(1));
   assert.equal(replay, 403);
   console.log(JSON.stringify({ ok: true, profile, checks: ['conditional-search-credential', 'tested-settings-required', 'real-form-submit', 'fragment-removed', 'credentials-written-privately',
-    'invite-displayed', 'no-browser-storage', 'inputs-cleared', 'mobile-no-overflow', 'CSP-script-works', 'replay-rejected'],
+    'direct-workbench-link', 'no-browser-storage', 'inputs-cleared', 'mobile-no-overflow', 'CSP-script-works', 'replay-rejected'],
     scope: 'isolated local Python HTTP server, real Chrome; synthetic connection-test result and keys; no provider or Docker calls' }));
 } finally {
   await browser?.close();

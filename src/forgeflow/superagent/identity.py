@@ -160,6 +160,8 @@ class ToolScope:
     budget_tokens: int
     expires_at: float
     run_token: str
+    #: None uses the principal's ACL. An empty set grants no documents.
+    knowledge_scopes: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         if not self.assignment_id or not self.run_token:

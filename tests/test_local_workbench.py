@@ -80,7 +80,7 @@ def _contents():
 
 
 def test_api_restart_preserves_cookie_and_owner_identity(launcher):
-    from forgeflow.api.auth import _identity, issue_cookie, verify_cookie
+    from forgeflow.api.auth import invite_principal_id, issue_cookie, verify_cookie
     from forgeflow.api.settings import Settings
 
     def settings():
@@ -89,9 +89,9 @@ def test_api_restart_preserves_cookie_and_owner_identity(launcher):
 
     before, after = settings(), settings()
     assert before.session_secret == after.session_secret
-    assert _identity(before, "synthetic-test-invitation") == _identity(after, "synthetic-test-invitation")
+    assert invite_principal_id(before, "synthetic-test-invitation") == invite_principal_id(after, "synthetic-test-invitation")
     cookie = issue_cookie(before, "synthetic-test-invitation")
-    assert verify_cookie(after, cookie) == _identity(before, "synthetic-test-invitation")
+    assert verify_cookie(after, cookie) == invite_principal_id(before, "synthetic-test-invitation")
     assert (launcher.SANDBOX / "api-session.key").stat().st_mode & 0o777 == 0o600
 
 

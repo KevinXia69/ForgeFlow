@@ -28,6 +28,8 @@ def odoo_only_compose(source: dict, image: str, temporary: Path) -> dict:
                 for name in ('odoo-db', 'odoo-init', 'odoo')}
     for service in services.values():
         service.pop('ports', None)
+        service.pop('build', None)
+        service.pop('pull_policy', None)
         service['restart'] = 'no'
     services['odoo-db']['volumes'] = [
         'odoo-db:/var/lib/postgresql/data', f'{temporary / "odoo-secret"}:/run/forgeflow:ro']

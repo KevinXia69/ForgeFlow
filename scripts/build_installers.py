@@ -147,20 +147,22 @@ def build(root: Path, output: Path, version: str, *, app_image: str | None = Non
             raise ValueError("release_version_mismatch")
         subprocess.run([sys.executable, str(source / "scripts/check_distribution.py"), str(source)], check=True)
         base = yaml.safe_load((source / "deploy/workbench/compose.yaml").read_text())
-        if app_image:
-            for name in ("setup", "api", "supervisor", "docmind", "bootstrap"):
-                base["services"][name]["image"] = app_image
-            for name in ("odoo", "odoo-init"):
-                base["services"][name]["image"] = odoo_image
         fallback = yaml.safe_load((source / "deploy/workbench/compose.source.yaml").read_text())
-        for service in fallback["services"].values():
+        for name, service in fallback["services"].items():
             service["build"]["context"] = "./source"
+            packaged = base["services"][name]
+            if app_image:
+                packaged["image"] = odoo_image if name in ("odoo", "odoo-init") else app_image
+                packaged.pop("build", None)
+                packaged.pop("pull_policy", None)
+            else:
+                packaged.update(service, pull_policy="never")
         for platform, launchers in PLATFORMS.items():
             folder_name = f"ForgeFlow-v{version}-{platform}"
             bundle = Path(temporary) / folder_name
             bundle.mkdir()
             shutil.copytree(source, bundle / "source")
-            for launcher in launchers:
+            for launcher in (*launchers, "drain.py"):
                 shutil.copy2(source / "installer" / launcher, bundle / launcher)
             for name in ("README.md", "README.zh-CN.md", "LICENSE", "NOTICE"):
                 shutil.copy2(source / name, bundle / name)

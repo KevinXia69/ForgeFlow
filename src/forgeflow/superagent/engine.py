@@ -18,6 +18,7 @@ What that buys, per the target architecture:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable
 from uuid import uuid4
@@ -163,6 +164,15 @@ def _goal_kind(goal: str) -> str:
     return " ".join(str(goal).lower().split())[:120]
 
 
+@dataclass(frozen=True, slots=True)
+class WorkerAttempt:
+    assignment_id: str
+    inputs: tuple[dict, ...]
+    tools: frozenset[str]
+    knowledge_scopes: frozenset[str] | None
+    remaining_tokens: int | None
+
+
 class ControlEngine:
     def __init__(self, store: ControlStore) -> None:
         self.store = store
@@ -245,6 +255,8 @@ class ControlEngine:
         ctx.require(Role.ADMIN, Role.PLANNER)
         if scope_mode not in {mode.value for mode in MandateScopeMode}:
             raise ValueError("invalid_mandate_scope")
+        if (metadata or {}).get("origin") == "trigger_admission":
+            raise ValueError("reserved_mandate_origin")
         capabilities = tuple(str(item) for item in capabilities)
         tools = tuple(str(item) for item in tools)
         knowledge_scopes = tuple(str(item) for item in knowledge_scopes)
@@ -305,7 +317,8 @@ class ControlEngine:
             if row is None:
                 raise ControlNotFound("mandate_not_active")
             tickets = cursor.execute(
-                "SELECT id FROM control_tickets WHERE tenant_id=%s AND mandate_id=%s AND state <> 'closed'",
+                "SELECT id FROM control_tickets WHERE tenant_id=%s AND mandate_id=%s "
+                "AND state <> 'closed' ORDER BY id FOR UPDATE",
                 (ctx.tenant_id, mandate_id)).fetchall()
             for ticket in tickets:
                 held = cursor.execute(
@@ -313,6 +326,14 @@ class ControlEngine:
                     "lease_expires_at=NULL, fencing_token=NULL, updated_at=now() "
                     "WHERE tenant_id=%s AND ticket_id=%s AND state='pending' RETURNING id",
                     (ctx.tenant_id, ticket["id"])).fetchall()
+                stopped = cursor.execute(
+                    "UPDATE control_effects SET state='cancelled', updated_at=now() "
+                    "WHERE tenant_id=%s AND ticket_id=%s AND state='running' "
+                    "AND kind='launch_worker' RETURNING fencing_token",
+                    (ctx.tenant_id, ticket["id"])).fetchall()
+                for effect in stopped:
+                    self.retire_worker(cursor, ctx.tenant_id, ticket["id"],
+                                       effect["fencing_token"], AssignmentState.CANCELLED.value)
                 reconciled = cursor.execute(
                     "UPDATE control_effects SET state='reconcile_required', "
                     "reconcile_state='unknown', updated_at=now() "
@@ -353,10 +374,63 @@ class ControlEngine:
                 "RETURNING id", (moment, moment)).fetchall()
         return len(rows)
 
+    def _worker_mandate(self, cursor, ctx: TenantContext, *, mandate_id: str,
+                        capability: str, object_ref: str | None, ticket_id: str | None,
+                        tool: str | None = None, cost_tokens: int = 0,
+                        active: bool = False) -> Mandate:
+        row = cursor.execute(
+            "SELECT * FROM control_mandates WHERE id=%s AND tenant_id=%s FOR UPDATE",
+            (mandate_id, ctx.tenant_id)).fetchone()
+        if row is None:
+            raise MandateDenied("mandate_not_found")
+        mandate = self._mandate_from_row(row)
+        if mandate.state != MandateState.ACTIVE.value:
+            raise MandateDenied("mandate_not_active")
+        current_policy = self._policy_version(cursor, ctx.tenant_id)
+        if mandate.policy_version != current_policy:
+            raise MandateDenied("mandate_policy_stale")
+        if mandate.deadline_at is not None and mandate.deadline_at < _now():
+            raise MandateDenied("mandate_expired")
+        if mandate.principal_id != ctx.principal_id:
+            raise MandateDenied("mandate_principal_mismatch")
+        if not mandate.permits_capability(capability):
+            raise MandateDenied("mandate_capability_denied")
+        if tool and not mandate.permits_tool(tool):
+            raise MandateDenied("mandate_tool_denied")
+        if object_ref is not None and not mandate.permits_object(object_ref):
+            raise MandateDenied("mandate_object_denied")
+        if ticket_id is not None:
+            ticket = cursor.execute(
+                "SELECT mandate_id, state, deadline_at FROM control_tickets "
+                "WHERE id=%s AND tenant_id=%s", (ticket_id, ctx.tenant_id)).fetchone()
+            if ticket is None:
+                raise MandateDenied("ticket_not_found")
+            if ticket["mandate_id"] is not None and str(ticket["mandate_id"]) != mandate.id:
+                raise MandateDenied("mandate_ticket_mismatch")
+            if ticket["deadline_at"] and ticket["deadline_at"] <= _now():
+                raise MandateDenied("ticket_deadline_exceeded")
+            if normalize_ticket_state(ticket["state"]) in {
+                    TicketState.CANCELLED.value, TicketState.CLOSED.value}:
+                raise MandateDenied("ticket_not_active")
+        if mandate.budget_effects is not None and ticket_id is not None:
+            used = cursor.execute(
+                "SELECT count(*) AS count FROM control_assignments "
+                "WHERE tenant_id=%s AND ticket_id=%s", (ctx.tenant_id, ticket_id)).fetchone()
+            # A running worker already occupies one of the allowed attempts.
+            if int(used["count"]) + (0 if active else 1) > mandate.budget_effects:
+                raise MandateDenied("mandate_effect_budget_exhausted")
+        if mandate.budget_tokens is not None and ticket_id is not None:
+            spent = cursor.execute(
+                "SELECT COALESCE(sum(spent_tokens), 0) AS tokens FROM control_tickets "
+                "WHERE tenant_id=%s AND id=%s", (ctx.tenant_id, ticket_id)).fetchone()
+            if int(spent["tokens"]) + max(0, int(cost_tokens)) > int(mandate.budget_tokens):
+                raise MandateDenied("mandate_token_budget_exhausted")
+        return mandate
+
     def authorize_tool_call(self, ctx: TenantContext, *, mandate_id: str, capability: str,
                             tool: str, object_ref: str | None = None,
                             ticket_id: str | None = None,
-                            cost_tokens: int = 0) -> MandateGrant:
+                            cost_tokens: int = 0, fencing_token: str | None = None) -> MandateGrant:
         """Re-validate authority for one tool call against the persisted mandate.
 
         Called on *every* tool invocation, so revocation, policy changes and
@@ -367,50 +441,16 @@ class ControlEngine:
         if not tool:
             raise MandateDenied("tool_required")
         with self.store.transaction() as cursor:
-            row = cursor.execute(
-                "SELECT * FROM control_mandates WHERE id=%s AND tenant_id=%s FOR UPDATE",
-                (mandate_id, ctx.tenant_id)).fetchone()
-            if row is None:
-                raise MandateDenied("mandate_not_found")
-            mandate = self._mandate_from_row(row)
-            if mandate.state != MandateState.ACTIVE.value:
-                raise MandateDenied("mandate_not_active")
-            current_policy = self._policy_version(cursor, ctx.tenant_id)
-            if mandate.policy_version != current_policy:
-                raise MandateDenied("mandate_policy_stale")
-            if mandate.deadline_at is not None and mandate.deadline_at < _now():
-                raise MandateDenied("mandate_expired")
-            if mandate.principal_id != ctx.principal_id:
-                raise MandateDenied("mandate_principal_mismatch")
-            if not mandate.permits_capability(capability):
-                raise MandateDenied("mandate_capability_denied")
-            if not mandate.permits_tool(tool):
-                raise MandateDenied("mandate_tool_denied")
-            if object_ref is not None and not mandate.permits_object(object_ref):
-                raise MandateDenied("mandate_object_denied")
-            if ticket_id is not None:
-                ticket = cursor.execute(
-                    "SELECT mandate_id, state FROM control_tickets "
-                    "WHERE id=%s AND tenant_id=%s", (ticket_id, ctx.tenant_id)).fetchone()
-                if ticket is None:
-                    raise MandateDenied("ticket_not_found")
-                if ticket["mandate_id"] is not None and str(ticket["mandate_id"]) != mandate.id:
-                    raise MandateDenied("mandate_ticket_mismatch")
-                if normalize_ticket_state(ticket["state"]) in {
-                        TicketState.CANCELLED.value, TicketState.CLOSED.value}:
-                    raise MandateDenied("ticket_not_active")
-            if mandate.budget_effects is not None and ticket_id is not None:
-                used = cursor.execute(
-                    "SELECT count(*) AS count FROM control_assignments "
-                    "WHERE tenant_id=%s AND ticket_id=%s", (ctx.tenant_id, ticket_id)).fetchone()
-                if int(used["count"]) >= int(mandate.budget_effects):
-                    raise MandateDenied("mandate_effect_budget_exhausted")
-            if mandate.budget_tokens is not None and ticket_id is not None:
-                spent = cursor.execute(
-                    "SELECT COALESCE(sum(spent_tokens), 0) AS tokens FROM control_tickets "
-                    "WHERE tenant_id=%s AND id=%s", (ctx.tenant_id, ticket_id)).fetchone()
-                if int(spent["tokens"]) + max(0, int(cost_tokens)) > int(mandate.budget_tokens):
-                    raise MandateDenied("mandate_token_budget_exhausted")
+            self._authorize(cursor, ctx)
+            mandate = self._worker_mandate(
+                cursor, ctx, mandate_id=mandate_id, capability=capability, tool=tool,
+                object_ref=object_ref, ticket_id=ticket_id, cost_tokens=cost_tokens,
+                active=fencing_token is not None)
+            if fencing_token is not None:
+                lease = self._worker_lease(cursor, ctx, ticket_id, fencing_token, mandate)
+                binding = lease["worker_binding"]
+                if not binding or binding["version"] != lease["version"]:
+                    raise StateTransitionRejected("worker_version_changed")
         return MandateGrant(mandate.id, mandate.tenant_id, mandate.principal_id,
                             capability, object_ref, mandate.policy_version,
                             mandate.deadline_at)
@@ -424,7 +464,9 @@ class ControlEngine:
                       merge: bool = True, occurred_at: datetime | None = None,
                       trust_level: str = "untrusted",
                       capability: str | None = None,
-                      idempotency_key: str | None = None) -> Admission:
+                      idempotency_key: str | None = None,
+                      cancellation_key: str | None = None,
+                      legacy_ticket_id: str | None = None) -> Admission:
         ctx.require(Role.ADMIN, Role.PLANNER)
         ctx.assert_tenant(ctx.tenant_id)
         if not source_id or not external_event_id or not payload_hash or not object_ref or not goal:
@@ -454,24 +496,39 @@ class ControlEngine:
                     (existing["id"],)).fetchone()
                 if admission is None:
                     raise RuntimeError("trigger_admission_missing")
+                if cancellation_key:
+                    original_ticket = str(admission["ticket_id"])
+                    if legacy_ticket_id and original_ticket != legacy_ticket_id:
+                        raise TriggerConflict("legacy_cancellation_ticket_conflict")
+                    thread_id = self._resolve_thread(cursor, ctx.tenant_id, object_ref)
+                    self._cancellation_ticket(cursor, ctx.tenant_id, thread_id,
+                                              cancellation_key, original_ticket)
                 return Admission(str(existing["id"]), str(admission["ticket_id"]),
                                  duplicate=True, thread_id=None, mandate_id=None)
 
             thread_id = self._resolve_thread(cursor, ctx.tenant_id, object_ref)
-            resolved_mandate = self._resolve_mandate(
-                cursor, ctx, mandate_id=mandate_id, object_ref=object_ref,
-                capability=capability, goal=goal)
-
-            attached_ticket = (self._active_ticket_in_thread(cursor, ctx.tenant_id, thread_id,
-                                                            resolved_kind)
-                               if merge else None)
+            if cancellation_key:
+                attached_ticket = self._cancellation_ticket(
+                    cursor, ctx.tenant_id, thread_id, cancellation_key, legacy_ticket_id)
+            else:
+                attached_ticket = (self._active_ticket_in_thread(cursor, ctx.tenant_id, thread_id,
+                                                                 resolved_kind)
+                                   if merge else None)
+            if cancellation_key and attached_ticket:
+                resolved_mandate = attached_ticket["mandate_id"]
+                resolved_mandate = str(resolved_mandate) if resolved_mandate else None
+            else:
+                resolved_mandate = self._resolve_mandate(
+                    cursor, ctx, mandate_id=mandate_id, object_ref=object_ref,
+                    capability=capability, goal=goal)
+            input_body = {"source_id": source_id, "external_event_id": external_event_id,
+                          "object_ref": object_ref, "payload_hash": payload_hash,
+                          "facts": (initial_payload or {}).get("input", {})}
             if attached_ticket is not None:
                 ticket_id = str(attached_ticket["id"])
                 input_id = self._insert_input(
                     cursor, ctx.tenant_id, ticket_id, trigger_id=trigger_id,
-                    body={"source_id": source_id, "external_event_id": external_event_id,
-                          "object_ref": object_ref, "payload_hash": payload_hash,
-                          "facts": (initial_payload or {}).get("input", {})},
+                    body=input_body,
                     kind="event", dedupe_key=f"trigger:{trigger_id}",
                     payload_hash=payload_hash, trust_level=trust_level)
                 cursor.execute(
@@ -483,7 +540,7 @@ class ControlEngine:
                     "trigger_id": trigger_id, "source_id": source_id,
                     "object_ref": object_ref, "input_id": input_id})
                 current = normalize_ticket_state(attached_ticket["state"])
-                if current == TicketState.WAITING_EVENT.value:
+                if not cancellation_key and current == TicketState.WAITING_EVENT.value:
                     queued = cursor.execute(
                         "SELECT count(*) AS count FROM control_effects WHERE tenant_id=%s "
                         "AND ticket_id=%s AND state='pending'",
@@ -493,7 +550,8 @@ class ControlEngine:
                     self._transition(cursor, ctx.tenant_id, ticket_id,
                                      TicketState.QUEUED.value,
                                      reason="new_input" if int(queued) else "observe_promoted")
-                self._wake_ticket(cursor, ctx.tenant_id, ticket_id)
+                if not cancellation_key:
+                    self._wake_ticket(cursor, ctx.tenant_id, ticket_id)
                 return Admission(str(trigger_id), ticket_id, duplicate=False,
                                  thread_id=thread_id, mandate_id=resolved_mandate,
                                  attached=True, input_id=input_id)
@@ -509,6 +567,12 @@ class ControlEngine:
             cursor.execute(
                 "INSERT INTO control_trigger_admissions(trigger_id, ticket_id) VALUES (%s, %s)",
                 (trigger_id, ticket_id))
+            if cancellation_key:
+                cursor.execute("UPDATE control_tickets SET cancellation_key=%s WHERE id=%s",
+                               (cancellation_key, ticket_id))
+                self._insert_input(cursor, ctx.tenant_id, ticket_id, body=input_body,
+                                   trigger_id=trigger_id, dedupe_key=f"trigger:{trigger_id}",
+                                   payload_hash=payload_hash, trust_level=trust_level)
             cursor.execute(
                 "INSERT INTO control_subscriptions(id, tenant_id, object_ref, ticket_id) "
                 "VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id, object_ref, ticket_id) "
@@ -535,6 +599,24 @@ class ControlEngine:
                     mandate_id=resolved_mandate)
             return Admission(str(trigger_id), ticket_id, duplicate=False,
                              thread_id=thread_id, mandate_id=resolved_mandate)
+
+    def _cancellation_ticket(self, cursor, tenant_id: str, thread_id: str, key: str,
+                             legacy_ticket_id: str | None):
+        # Both channels lock the same order even when it has no ticket yet.
+        # Completed occurrences can still receive evidence without waking work.
+        cursor.execute("SELECT id FROM control_threads WHERE id=%s FOR UPDATE", (thread_id,))
+        ticket = cursor.execute(
+            "SELECT id, state, mandate_id FROM control_tickets WHERE tenant_id=%s "
+            "AND cancellation_key=%s FOR UPDATE", (tenant_id, key)).fetchone()
+        if legacy_ticket_id:
+            if ticket is None:
+                ticket = cursor.execute(
+                    "UPDATE control_tickets SET cancellation_key=%s WHERE tenant_id=%s "
+                    "AND id=%s AND cancellation_key IS NULL RETURNING id, state, mandate_id",
+                    (key, tenant_id, legacy_ticket_id)).fetchone()
+            if ticket is None or str(ticket["id"]) != legacy_ticket_id:
+                raise TriggerConflict("legacy_cancellation_ticket_conflict")
+        return ticket
 
     def _resolve_thread(self, cursor, tenant_id: str, object_ref: str) -> str:
         row = cursor.execute(
@@ -650,17 +732,6 @@ class ControlEngine:
             self._wake_ticket(cursor, ctx.tenant_id, ticket_id)
             return str(input_id)
 
-    def consume_inputs(self, ctx: TenantContext, *, ticket_id: str,
-                       assignment_id: str) -> list[dict]:
-        ctx.assert_tenant(ctx.tenant_id)
-        with self.store.transaction() as cursor:
-            rows = cursor.execute(
-                "UPDATE control_inputs SET state='consumed', consumed_at=now(), "
-                "consumed_by=%s WHERE tenant_id=%s AND ticket_id=%s AND state='pending' "
-                "RETURNING id, kind, trust_level, body, payload_hash, created_at",
-                (assignment_id, ctx.tenant_id, ticket_id)).fetchall()
-            return [dict(row) for row in rows]
-
     # ----------------------------------------------------------- state machine
     def _transition(self, cursor, tenant_id: str, ticket_id: str, to_state: str, *,
                     reason: str | None = None, expected: str | None = None) -> str:
@@ -688,6 +759,10 @@ class ControlEngine:
             if not reopening:
                 raise StateTransitionRejected(
                     "illegal_ticket_transition", f"{current} -> {target}")
+        return self._record_transition(cursor, tenant_id, ticket_id, current, target, reason)
+
+    def _record_transition(self, cursor, tenant_id, ticket_id, current, target, reason):
+        """Persist a checked transition while holding the ticket row lock."""
         cursor.execute(
             "UPDATE control_tickets SET state=%s, version=version+1, updated_at=now(), "
             "stop_reason=COALESCE(%s, stop_reason), "
@@ -759,18 +834,27 @@ class ControlEngine:
 
     def request_effect(self, ctx: TenantContext, *, ticket_id: str, kind: str,
                        payload: dict | None = None,
-                       idempotency_key: str | None = None) -> str:
+                       idempotency_key: str | None = None, reuse_active: bool = False) -> str:
         ctx.assert_tenant(ctx.tenant_id)
         with self.store.transaction() as cursor:
             self._authorize(cursor, ctx)
             ticket = cursor.execute(
-                "SELECT mandate_id, state FROM control_tickets WHERE id=%s AND tenant_id=%s",
+                "SELECT mandate_id, state FROM control_tickets WHERE id=%s AND tenant_id=%s"
+                + (" FOR UPDATE" if reuse_active else ""),
                 (ticket_id, ctx.tenant_id)).fetchone()
             if ticket is None:
                 raise ControlNotFound("ticket_not_found")
             if normalize_ticket_state(ticket["state"]) in {
                     TicketState.CANCELLED.value, TicketState.CLOSED.value}:
                 raise StateTransitionRejected("ticket_not_active")
+            if reuse_active:
+                row = cursor.execute(
+                    "SELECT id FROM control_effects WHERE tenant_id=%s AND ticket_id=%s "
+                    "AND kind=%s AND idempotency_key=%s AND payload=%s AND state IN ('pending','running') "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (ctx.tenant_id, ticket_id, kind, idempotency_key, Jsonb(payload or {}))).fetchone()
+                if row is not None:
+                    return str(row["id"])
             effect_id = self.promise_effect(
                 cursor, tenant_id=ctx.tenant_id, ticket_id=ticket_id, kind=kind,
                 payload=payload, idempotency_key=idempotency_key,
@@ -781,7 +865,8 @@ class ControlEngine:
 
     def claim_effect(self, worker_id: str, lease_seconds: int = 60,
                      tenant_id: str | None = None,
-                     ticket_id: str | None = None) -> dict[str, Any] | None:
+                     ticket_id: str | None = None,
+                     effect_id: str | None = None) -> dict[str, Any] | None:
         """Claim one runnable effect, refusing work that is no longer authorised."""
         if not worker_id or lease_seconds < 1:
             raise ValueError("invalid_lease")
@@ -791,6 +876,13 @@ class ControlEngine:
                 "SELECT e.* FROM control_effects e "
                 "JOIN control_tickets t ON t.id=e.ticket_id AND t.tenant_id=e.tenant_id "
                 "WHERE e.state='pending' AND e.available_at <= now() "
+                "AND (e.kind <> 'launch_worker' OR (NOT EXISTS ("
+                "  SELECT 1 FROM control_attentions a WHERE a.tenant_id=e.tenant_id "
+                "  AND a.ticket_id=e.ticket_id AND a.state='open' AND a.blocking) AND NOT EXISTS ("
+                "  SELECT 1 FROM control_effects other WHERE other.tenant_id=e.tenant_id "
+                "  AND other.ticket_id=e.ticket_id AND other.id<>e.id AND other.kind=e.kind "
+                "  AND (other.state='running' OR (other.state='pending' "
+                "       AND other.worker_binding IS NOT NULL AND e.worker_binding IS NULL))))) "
                 "AND t.state NOT IN ('cancelled','closed') "
                 "AND (t.deadline_at IS NULL OR t.deadline_at > now()) "
                 "AND NOT EXISTS (SELECT 1 FROM control_task_dependencies d "
@@ -798,12 +890,15 @@ class ControlEngine:
                 "                AND d.state='pending') "
                 + ("AND e.tenant_id=%s " if tenant_id else "")
                 + ("AND e.ticket_id=%s " if ticket_id else "")
-                + "ORDER BY e.available_at, e.created_at FOR UPDATE OF e SKIP LOCKED LIMIT 1")
+                + ("AND e.id=%s " if effect_id else "")
+                + "ORDER BY e.available_at, e.created_at FOR UPDATE OF t, e SKIP LOCKED LIMIT 1")
             params: list[Any] = []
             if tenant_id:
                 params.append(tenant_id)
             if ticket_id:
                 params.append(ticket_id)
+            if effect_id:
+                params.append(effect_id)
             row = cursor.execute(query, tuple(params)).fetchone()
             if row is None:
                 return None
@@ -892,24 +987,54 @@ class ControlEngine:
                          EffectState.RECONCILE_REQUIRED.value}:
             raise ValueError("invalid_effect_state")
         with self.store.transaction() as cursor:
-            row = cursor.execute(
-                "UPDATE control_effects SET state=%s, updated_at=now() "
-                "WHERE id=%s AND tenant_id=%s AND state='running' AND fencing_token=%s "
-                "RETURNING ticket_id, kind, side_effect_class",
-                (state, effect_id, tenant_id, fencing_token)).fetchone()
-            if row is None:
-                raise FencingError("fencing_token_rejected")
-            ticket_id = str(row["ticket_id"])
-            self._append_event(cursor, tenant_id, ticket_id, "effect_completed", {
-                "effect_id": effect_id, "state": state, "detail": detail or {}})
-            cursor.execute(
-                "UPDATE control_tickets SET spent_effects=spent_effects+1, "
-                "progress_at=now(), progress_kind=%s, updated_at=now() "
-                "WHERE id=%s AND tenant_id=%s",
-                (f"effect:{row['kind']}", ticket_id, tenant_id))
+            self._complete_effect(cursor, effect_id, tenant_id, fencing_token, state, detail)
+
+    @staticmethod
+    def retire_worker(cursor, tenant_id, ticket_id, fencing_token, state):
+        """End only the attempt owned by this lease, including pre-upgrade attempts."""
+        row = cursor.execute(
+            "UPDATE control_assignments SET state=%s, ceased_at=now(), updated_at=now() "
+            "WHERE tenant_id=%s AND ticket_id=%s AND fencing_token=%s "
+            "AND state IN ('leased','running') RETURNING id",
+            (state, tenant_id, ticket_id, fencing_token)).fetchone()
+        if row is not None and state == AssignmentState.EXPIRED.value:
+            # Old dispatchers acknowledged at launch. Only recover inputs whose
+            # recorded consumer is this exact interrupted attempt.
+            rows = cursor.execute(
+                "UPDATE control_inputs SET state='pending', consumed_at=NULL, consumed_by=NULL "
+                "WHERE tenant_id=%s AND ticket_id=%s AND state='consumed' AND consumed_by=%s "
+                "RETURNING id", (tenant_id, ticket_id, row["id"])).fetchall()
+            return [item["id"] for item in rows]
+        return []
+
+    def _complete_effect(self, cursor, effect_id, tenant_id, fencing_token, state, detail):
+        row = cursor.execute(
+            "UPDATE control_effects SET state=%s, updated_at=now() "
+            "WHERE id=%s AND tenant_id=%s AND state='running' AND fencing_token=%s "
+            "AND (kind<>'launch_worker' OR lease_expires_at > clock_timestamp()) "
+            "RETURNING ticket_id, kind, side_effect_class",
+            (state, effect_id, tenant_id, fencing_token)).fetchone()
+        if row is None:
+            raise FencingError("fencing_token_rejected")
+        ticket_id = str(row["ticket_id"])
+        if row["kind"] == EffectKind.LAUNCH_WORKER.value and state in {"failed", "cancelled"}:
+            self.retire_worker(cursor, tenant_id, ticket_id, fencing_token, state)
+            if (detail or {}).get("error") in {"legacy_worker_unmatched", "worker_inputs_changed"}:
+                self._open_attention(
+                    cursor, tenant_id, ticket_id, AttentionNeed.FAILURE.value,
+                    "The original worker inputs could not be verified. Review the task before retrying.",
+                    detail={"effect_id": effect_id, "reason": detail["error"]})
+        self._append_event(cursor, tenant_id, ticket_id, "effect_completed", {
+            "effect_id": effect_id, "state": state, "detail": detail or {}})
+        cursor.execute(
+            "UPDATE control_tickets SET spent_effects=spent_effects+1, "
+            "progress_at=now(), progress_kind=%s, updated_at=now() "
+            "WHERE id=%s AND tenant_id=%s",
+            (f"effect:{row['kind']}", ticket_id, tenant_id))
 
     def release_effect(self, *, effect_id: str, tenant_id: str, fencing_token: str,
-                       delay_seconds: float = 0.0, code: str = "released") -> None:
+                       delay_seconds: float = 0.0, code: str = "released",
+                       detail: dict[str, Any] | None = None) -> None:
         """Return an effect to the queue without counting a failure."""
         with self.store.transaction() as cursor:
             row = cursor.execute(
@@ -921,8 +1046,13 @@ class ControlEngine:
                 (float(delay_seconds), effect_id, tenant_id, fencing_token)).fetchone()
             if row is None:
                 raise FencingError("fencing_token_rejected")
+            if code == "awaiting_replacement_evidence":
+                # Waiting for a scheduled ERP read is expected. Keep progress_at
+                # unchanged so a dispatcher that stops checking is still visible.
+                cursor.execute("UPDATE control_tickets SET progress_kind=%s WHERE id=%s AND tenant_id=%s",
+                               (code, row["ticket_id"], tenant_id))
             self._append_event(cursor, tenant_id, str(row["ticket_id"]), "effect_released", {
-                "effect_id": effect_id, "reason": code})
+                "effect_id": effect_id, "reason": code, **({"detail": detail} if detail else {})})
 
     def pending_effect_count(self, tenant_id: str) -> int:
         row = self.store.connection.execute(
@@ -945,20 +1075,123 @@ class ControlEngine:
             if normalize_ticket_state(ticket["state"]) in {
                     TicketState.CANCELLED.value, TicketState.CLOSED.value}:
                 raise StateTransitionRejected("ticket_not_active")
-            attempt = cursor.execute(
-                "SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM control_assignments "
-                "WHERE tenant_id=%s AND ticket_id=%s", (ctx.tenant_id, ticket_id)).fetchone()["next"]
-            assignment_id = _uuid()
-            cursor.execute(
-                "INSERT INTO control_assignments(id, tenant_id, ticket_id, runner, capability, "
-                "attempt, state, fencing_token, mandate_id) VALUES (%s, %s, %s, %s, %s, %s, "
-                "'running', %s, %s)",
-                (assignment_id, ctx.tenant_id, ticket_id, runner, capability, attempt,
-                 fencing_token, mandate_id or ticket["mandate_id"]))
-            self._append_event(cursor, ctx.tenant_id, ticket_id, "assignment_started", {
-                "assignment_id": assignment_id, "runner": runner,
-                "capability": capability, "attempt": int(attempt)})
+            return self._insert_assignment(cursor, ctx, ticket_id, capability, runner,
+                                           fencing_token, mandate_id or ticket["mandate_id"])
+
+    def _insert_assignment(self, cursor, ctx, ticket_id, capability, runner,
+                           fencing_token, mandate_id) -> str:
+        attempt = cursor.execute(
+            "SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM control_assignments "
+            "WHERE tenant_id=%s AND ticket_id=%s", (ctx.tenant_id, ticket_id)).fetchone()["next"]
+        assignment_id = _uuid()
+        cursor.execute(
+            "INSERT INTO control_assignments(id, tenant_id, ticket_id, runner, capability, "
+            "attempt, state, fencing_token, mandate_id) VALUES (%s, %s, %s, %s, %s, %s, "
+            "'running', %s, %s)",
+            (assignment_id, ctx.tenant_id, ticket_id, runner, capability, attempt,
+             fencing_token, mandate_id))
+        self._append_event(cursor, ctx.tenant_id, ticket_id, "assignment_started", {
+            "assignment_id": assignment_id, "runner": runner,
+            "capability": capability, "attempt": int(attempt)})
         return assignment_id
+
+    def _worker_lease(self, cursor, ctx, ticket_id, fencing_token, mandate):
+        row = cursor.execute(
+            "SELECT e.id, e.worker_binding, e.attempt, t.version, t.spent_tokens, "
+            "m.metadata->>'origin' AS origin FROM control_effects e "
+            "JOIN control_tickets t ON t.id=e.ticket_id AND t.tenant_id=e.tenant_id "
+            "JOIN control_mandates m ON m.id=t.mandate_id AND m.tenant_id=t.tenant_id "
+            "WHERE e.tenant_id=%s AND e.ticket_id=%s AND e.fencing_token=%s "
+            "AND e.kind='launch_worker' AND e.state='running' AND m.id=%s "
+            "AND (e.mandate_id IS NULL OR e.mandate_id=m.id) "
+            "AND e.lease_expires_at > clock_timestamp() FOR UPDATE OF t, e",
+            (ctx.tenant_id, ticket_id, fencing_token, mandate.id)).fetchone()
+        if row is None:
+            raise FencingError("worker_lease_lost")
+        binding = row["worker_binding"]
+        if binding and (binding["mandate_id"] != mandate.id
+                        or binding["revision"] != mandate.revision):
+            raise MandateDenied("worker_mandate_changed")
+        return row
+
+    def _recover_legacy_attempt(self, cursor, ctx, ticket_id, effect_id, capability):
+        """The old watchdog cleared the effect token but left the assignment active."""
+        old = cursor.execute(
+            "SELECT id, fencing_token, mandate_id, capability FROM control_assignments "
+            "WHERE tenant_id=%s AND ticket_id=%s AND state IN ('leased','running') FOR UPDATE",
+            (ctx.tenant_id, ticket_id)).fetchone()
+        if not old:
+            return None
+        # Match the assignment's audit interval to exactly one recovered worker.
+        # Never retire an attempt whose token still has an owner.
+        matches = cursor.execute(
+            "SELECT DISTINCT e.id FROM control_events started "
+            "JOIN control_events recovered USING (tenant_id, ticket_id) "
+            "JOIN control_effects e ON e.tenant_id=started.tenant_id AND e.ticket_id=started.ticket_id "
+            "AND e.id::text=recovered.payload->>'effect_id' AND e.kind='launch_worker' "
+            "WHERE started.tenant_id=%s AND started.ticket_id=%s AND started.kind='assignment_started' "
+            "AND started.payload->>'assignment_id'=%s AND recovered.kind='lease_recovered' "
+            "AND recovered.sequence > started.sequence AND NOT EXISTS ("
+            "SELECT 1 FROM control_effects live WHERE live.tenant_id=started.tenant_id "
+            "AND live.ticket_id=started.ticket_id AND live.fencing_token=%s)",
+            (ctx.tenant_id, ticket_id, str(old["id"]), old["fencing_token"])).fetchall()
+        if (not old["fencing_token"] or str(old["mandate_id"]) != ctx.mandate_id
+                or old["capability"] != capability or matches != [{"id": effect_id}]):
+            raise StateTransitionRejected("legacy_worker_unmatched")
+        ids = self.retire_worker(cursor, ctx.tenant_id, ticket_id, old["fencing_token"], "expired")
+        self._append_event(cursor, ctx.tenant_id, ticket_id, "legacy_worker_recovered", {
+            "effect_id": str(effect_id), "assignment_id": str(old["id"])})
+        return ids or None
+
+    def _worker_inputs(self, cursor, tenant_id, ticket_id, binding, ids=None):
+        """Load the first batch or its exact saved references, including an empty batch."""
+        if binding:
+            ids = [item["id"] for item in binding["inputs"]]
+        rows = cursor.execute(
+            "SELECT id, kind, trust_level, body, payload_hash, created_at, "
+            "encode(sha256(convert_to(body::text,'UTF8')), 'hex') AS digest "
+            "FROM control_inputs WHERE tenant_id=%s AND ticket_id=%s AND state='pending' "
+            "AND (%s::uuid[] IS NULL OR id=ANY(%s::uuid[])) ORDER BY created_at, id FOR UPDATE",
+            (tenant_id, ticket_id, ids, ids)).fetchall()
+        refs = [{"id": str(row["id"]), "kind": row["kind"], "trust": row["trust_level"],
+                 "hash": row["payload_hash"], "digest": row.pop("digest")} for row in rows]
+        if binding and refs != binding["inputs"]:
+            raise StateTransitionRejected("worker_inputs_changed")
+        return tuple(rows), refs
+
+    def begin_worker_attempt(self, ctx: TenantContext, *, ticket_id: str, capability: str,
+                             runner: str, fencing_token: str, object_ref: str) -> WorkerAttempt:
+        """Bind input references to the lease before making any external call."""
+        if not ctx.mandate_id or not object_ref:
+            raise MandateDenied("worker_scope_missing")
+        with self.store.transaction() as cursor:
+            self._authorize(cursor, ctx)
+            mandate = self._worker_mandate(
+                cursor, ctx, mandate_id=ctx.mandate_id, capability=capability,
+                ticket_id=ticket_id, object_ref=object_ref)
+            effect = self._worker_lease(cursor, ctx, ticket_id, fencing_token, mandate)
+            binding = effect["worker_binding"]
+            if binding and binding["object_ref"] != object_ref:
+                raise MandateDenied("worker_object_changed")
+            remaining = None
+            if mandate.budget_tokens is not None:
+                remaining = mandate.budget_tokens - int(effect["spent_tokens"])
+                if remaining <= 0:
+                    raise MandateDenied("mandate_token_budget_exhausted")
+            legacy_ids = None
+            if binding is None and effect["attempt"] > 1:
+                legacy_ids = self._recover_legacy_attempt(cursor, ctx, ticket_id, effect["id"], capability)
+            inputs, refs = self._worker_inputs(cursor, ctx.tenant_id, ticket_id, binding, legacy_ids)
+            binding = {"object_ref": object_ref, "inputs": refs, "version": effect["version"],
+                       "mandate_id": mandate.id, "revision": mandate.revision}
+            cursor.execute("UPDATE control_effects SET worker_binding=%s WHERE id=%s",
+                           (Jsonb(binding), effect["id"]))
+            assignment_id = self._insert_assignment(
+                cursor, ctx, ticket_id, capability, runner, fencing_token, mandate.id)
+            scopes = mandate.knowledge_scopes
+            return WorkerAttempt(assignment_id, inputs, mandate.tools,
+                                 None if not scopes and effect["origin"] == "trigger_admission"
+                                 else scopes, remaining)
 
     def record_worker_result(self, ctx: TenantContext, *, ticket_id: str,
                              assignment_id: str, report: WorkerReport | dict,
@@ -972,50 +1205,77 @@ class ControlEngine:
         transaction that the exception rolls back.
         """
         payload = report.as_dict() if isinstance(report, WorkerReport) else dict(report)
-        status = str(payload.get("status", "failed"))
+        status = str(payload.setdefault("status", "failed"))
         if status not in {"completed", "needs_input", "waiting_event", "failed"}:
             raise ValueError("invalid_worker_status")
         rejection: str | None = None
+        token = fencing_token or payload.get("fencing_token")
+        if isinstance(report, WorkerReport):
+            token = token or report.fencing_token
+            payload["fencing_token"] = report.fencing_token
         with self.store.transaction() as cursor:
+            # Revocation locks the mandate before touching a ticket's effects.
+            if ctx.mandate_id:
+                cursor.execute("SELECT id FROM control_mandates WHERE tenant_id=%s AND id=%s "
+                               "FOR UPDATE", (ctx.tenant_id, ctx.mandate_id))
             ticket = cursor.execute(
-                "SELECT state, mandate_id FROM control_tickets "
+                "SELECT state, mandate_id, version FROM control_tickets "
                 "WHERE id=%s AND tenant_id=%s FOR UPDATE",
                 (ticket_id, ctx.tenant_id)).fetchone()
             if ticket is None:
                 raise ControlNotFound("ticket_not_found")
             state = normalize_ticket_state(ticket["state"])
             assignment = cursor.execute(
-                "SELECT id, state, fencing_token FROM control_assignments "
+                "SELECT id, state, fencing_token, capability FROM control_assignments "
                 "WHERE id=%s AND tenant_id=%s AND ticket_id=%s FOR UPDATE",
                 (assignment_id, ctx.tenant_id, ticket_id)).fetchone()
             if assignment is None:
                 raise ControlNotFound("assignment_not_found")
+            owned = None
             if state in {TicketState.CANCELLED.value, TicketState.CLOSED.value} or \
                     assignment["state"] == AssignmentState.CANCELLED.value:
                 rejection = "ticket_cancelled"
-            elif assignment["state"] in {AssignmentState.COMPLETED.value,
-                                         AssignmentState.FAILED.value,
-                                         AssignmentState.REJECTED.value,
-                                         AssignmentState.EXPIRED.value}:
+            elif assignment["state"] not in {"leased", "running"}:
                 rejection = "assignment_already_finalized"
-            else:
-                recorded_token = (assignment["fencing_token"]
-                                  or payload.get("fencing_token") or fencing_token)
-                if recorded_token and assignment["fencing_token"] is not None:
+            elif assignment["fencing_token"] is not None:
+                recorded = str(assignment["fencing_token"])
+                if token != recorded or payload.get("fencing_token", token) != recorded:
+                    rejection = "fencing_token_mismatch"
+                else:
                     owned = cursor.execute(
-                        "SELECT 1 FROM control_effects WHERE tenant_id=%s AND ticket_id=%s "
-                        "AND state='running' AND fencing_token=%s",
-                        (ctx.tenant_id, ticket_id, recorded_token)).fetchone()
+                        "SELECT id, payload, worker_binding, lease_expires_at > clock_timestamp() AS live "
+                        "FROM control_effects WHERE tenant_id=%s AND ticket_id=%s "
+                        "AND state='running' AND fencing_token=%s FOR UPDATE",
+                        (ctx.tenant_id, ticket_id, recorded)).fetchone()
                     if owned is None:
                         rejection = "fencing_token_stale"
+                    elif not owned["live"]:
+                        # Leave the attempt intact until the watchdog can recover its input.
+                        rejection = "worker_lease_expired"
             if rejection is None:
-                return self._commit_worker_result(
+                binding = owned and owned["worker_binding"]
+                if binding:
+                    self._authorize(cursor, ctx)
+                    if ctx.mandate_id != binding["mandate_id"]:
+                        raise MandateDenied("mandate_ticket_mismatch")
+                    mandate = self._worker_mandate(
+                        cursor, ctx, mandate_id=ctx.mandate_id, capability=assignment["capability"],
+                        ticket_id=ticket_id, object_ref=binding["object_ref"], active=True,
+                        cost_tokens=int((payload.get("usage") or {}).get("tokens") or 0))
+                    if mandate.revision != binding["revision"] or ticket["version"] != binding["version"]:
+                        raise StateTransitionRejected("worker_version_changed")
+                    self._worker_inputs(cursor, ctx.tenant_id, ticket_id, binding)
+                final = self._commit_worker_result(
                     cursor, ctx, ticket_id=ticket_id, assignment_id=assignment_id,
                     payload=payload, status=status, state=state)
+                if binding:
+                    self._finish_worker(cursor, ctx.tenant_id, ticket_id, owned, recorded,
+                                        assignment, payload, final)
+                return final
         self._record_rejection(ctx.tenant_id, ticket_id=ticket_id,
                                assignment_id=assignment_id, reason=rejection,
                                payload=payload,
-                               mark_assignment=rejection != "assignment_already_finalized")
+                               mark_assignment=rejection == "fencing_token_stale")
         raise LateResultRejected(rejection)
 
     def _commit_worker_result(self, cursor, ctx: TenantContext, *, ticket_id: str,
@@ -1047,6 +1307,81 @@ class ControlEngine:
             self._transition(cursor, ctx.tenant_id, ticket_id, target,
                              reason=f"worker_{status}")
         return final_state
+
+    def _finish_worker(self, cursor, tenant_id, ticket_id, effect, token,
+                       assignment, report, final):
+        """Acknowledge only this batch, project the report and close its lease together."""
+        binding = effect["worker_binding"]
+        assignment_id = str(assignment["id"])
+        capability = assignment["capability"]
+        if final == "completed":
+            cursor.execute(
+                "UPDATE control_inputs SET state='consumed', consumed_at=now(), consumed_by=%s "
+                "WHERE tenant_id=%s AND ticket_id=%s AND state='pending' AND id=ANY(%s::uuid[])",
+                (assignment_id, tenant_id, ticket_id, [r["id"] for r in binding["inputs"]]))
+        # A worker can ask a question. Only a prepared plan can ask for approval.
+        questions = []
+        for item in report.get("required_attention") or ():
+            need = item.get("need", AttentionNeed.FACT.value)
+            if need in {n.value for n in AttentionNeed} and need != AttentionNeed.APPROVAL.value:
+                questions.append((need, item.get("question", "The investigation needs a decision.")))
+        status = report["status"]
+        detail = {"assignment_id": assignment_id}
+        if not questions and status == "failed":
+            questions.append(("failure", "The investigation could not finish: " +
+                              str(report.get("summary", ""))))
+        if not questions and status == "needs_input":
+            unknowns = report.get("unknowns") or []
+            detail["unknowns"] = unknowns
+            questions.append(("fact", unknowns[0] if unknowns else
+                              "The investigation is missing a business fact."))
+        for need, question in questions:
+            self._open_attention(cursor, tenant_id, ticket_id, need, str(question), detail=detail)
+        if status == "completed" and not questions:
+            self._continue_worker(cursor, tenant_id, ticket_id, effect, capability, report)
+        self._complete_effect(cursor, str(effect["id"]), tenant_id, token, final, {
+            "status": status, "assignment_id": assignment_id, "worker": capability,
+            "summary": report.get("summary"), "usage": report.get("usage", {}),
+            "usage_complete": bool(report.get("usage_complete"))})
+
+    def _continue_worker(self, cursor, tenant_id, ticket_id, effect, capability, report):
+        binding = effect["worker_binding"]
+        pending = cursor.execute(
+            "SELECT 1 FROM control_inputs WHERE tenant_id=%s AND ticket_id=%s "
+            "AND state='pending' LIMIT 1", (tenant_id, ticket_id)).fetchone()
+        kind = report.get("next_effect")
+        if pending:
+            # New facts must be investigated before planning from the older report.
+            kind = EffectKind.LAUNCH_WORKER.value
+            self._transition(cursor, tenant_id, ticket_id, TicketState.QUEUED.value,
+                             reason="new_input")
+        elif kind is None and report.get("plan_request") is not None:
+            kind = EffectKind.PREPARE_PLAN.value
+        # Execution and approval always originate in the plan layer.
+        if kind not in {EffectKind.LAUNCH_WORKER.value, EffectKind.ROUTE_DECISION.value,
+                        EffectKind.PREPARE_PLAN.value}:
+            return
+        payload = {"object_ref": binding["object_ref"], "capability": capability}
+        if kind == EffectKind.LAUNCH_WORKER.value:
+            if cursor.execute(
+                    "SELECT 1 FROM control_effects WHERE tenant_id=%s AND ticket_id=%s "
+                    "AND kind='launch_worker' AND state='pending' LIMIT 1",
+                    (tenant_id, ticket_id)).fetchone():
+                return
+            payload.update(self._launch_options(effect["payload"]))
+        else:
+            payload["plan_request"] = report.get("plan_request") or {}
+        next_id = self.promise_effect(
+            cursor, tenant_id=tenant_id, ticket_id=ticket_id, kind=kind, payload=payload,
+            mandate_id=binding["mandate_id"],
+            idempotency_key=f"{effect['id']}:{binding['version']}:{kind}")
+        self._append_event(cursor, tenant_id, ticket_id, "effect_requested", {
+            "effect_id": next_id, "kind": kind, "parent_effect_id": str(effect["id"])})
+
+    @staticmethod
+    def _launch_options(payload):
+        return {key: payload[key] for key in ("tools", "budget_seconds", "budget_tokens", "goal")
+                if key in payload}
 
     def _record_rejection(self, tenant_id: str, *, ticket_id: str, assignment_id: str,
                           reason: str, payload: dict, mark_assignment: bool) -> None:
@@ -1192,14 +1527,19 @@ class ControlEngine:
         if ticket is None or ticket["mandate_id"] is None:
             return None
         last = cursor.execute(
-            "SELECT capability FROM control_assignments WHERE tenant_id=%s "
-            "AND ticket_id=%s AND capability IS NOT NULL ORDER BY created_at DESC "
+            "SELECT a.capability, e.payload, e.worker_binding FROM control_assignments a "
+            "LEFT JOIN control_effects e ON e.tenant_id=a.tenant_id AND e.ticket_id=a.ticket_id "
+            "AND e.fencing_token=a.fencing_token WHERE a.tenant_id=%s "
+            "AND a.ticket_id=%s AND a.capability IS NOT NULL ORDER BY a.created_at DESC "
             "LIMIT 1", (tenant_id, ticket_id)).fetchone()
         capability = str(last["capability"]) if last is not None else "assess"
+        previous = (last["payload"] or {}) if last else {}
+        binding = (last["worker_binding"] or {}) if last else {}
         effect_id = self.promise_effect(
             cursor, tenant_id=tenant_id, ticket_id=ticket_id,
             kind=EffectKind.LAUNCH_WORKER.value,
-            payload={"capability": capability,
+            payload={"capability": capability, **self._launch_options(previous),
+                     "object_ref": binding.get("object_ref") or previous.get("object_ref"),
                      "input": {"resumed_from_attention": need_type,
                                "input_id": input_id}},
             mandate_id=str(ticket["mandate_id"]))
@@ -1363,6 +1703,65 @@ class ControlEngine:
                                  reason=reason)
             return len(effects)
 
+    def queue_reconciled_verification(self, cursor, ctx: TenantContext, *, locked_ticket,
+                                      receipt: dict, verification: dict, verification_key: str,
+                                      attention_id: str | None) -> str:
+        """Record a proven readback in the transaction that locked its business link and ticket."""
+        ctx.require(Role.ADMIN, Role.APPROVER, Role.PLANNER)
+        self._authorize(cursor, ctx)
+        ticket_id = str(locked_ticket["id"])
+        current = normalize_ticket_state(locked_ticket["state"])
+        parked = current in {TicketState.BLOCKED.value, TicketState.WAITING_INPUT.value}
+        if parked or attention_id:
+            if parked and locked_ticket["stop_reason"] not in {
+                    "execution_result_unknown", "attention:result_unknown"}:
+                raise ValueError("reconciliation_blocked")
+            self._answer_receipt_attention(cursor, ctx.tenant_id, ticket_id, receipt, attention_id)
+        target = TicketState.VERIFYING.value
+        if parked:
+            self._record_transition(cursor, ctx.tenant_id, ticket_id, current, target,
+                                    "execution_reconciled")
+        else:
+            self._transition(cursor, ctx.tenant_id, ticket_id, target, reason="execution_reconciled")
+
+        # Resume only matching read-only verification. A parked write stays parked.
+        kind = EffectKind.VERIFY_EXECUTION.value
+        effect = cursor.execute(
+            "SELECT id, state FROM control_effects WHERE tenant_id=%s AND ticket_id=%s "
+            "AND kind=%s AND payload @> %s AND idempotency_key=%s AND state IN ('pending','running') "
+            "ORDER BY created_at LIMIT 1 FOR UPDATE",
+            (ctx.tenant_id, ticket_id, kind, Jsonb(verification), verification_key)).fetchone()
+        if effect is not None:
+            if parked and effect["state"] == "pending":
+                cursor.execute("UPDATE control_effects SET available_at=now(), updated_at=now() "
+                               "WHERE tenant_id=%s AND id=%s", (ctx.tenant_id, effect["id"]))
+            return str(effect["id"])
+        effect_id = self.promise_effect(cursor, tenant_id=ctx.tenant_id, ticket_id=ticket_id,
+                                        kind=kind, payload=verification,
+                                        mandate_id=locked_ticket["mandate_id"],
+                                        idempotency_key=verification_key)
+        self._append_event(cursor, ctx.tenant_id, ticket_id, "effect_requested",
+                           {"effect_id": effect_id, "kind": kind})
+        return effect_id
+
+    def _answer_receipt_attention(self, cursor, tenant_id, ticket_id, receipt, attention_id):
+        """Require the exact outcome hold and retain every unrelated blocker."""
+        open_items = cursor.execute(
+            "SELECT id, need_type, blocking, detail @> %s AS matches FROM control_attentions "
+            "WHERE tenant_id=%s AND ticket_id=%s AND state='open' FOR UPDATE",
+            (Jsonb(receipt), tenant_id, ticket_id)).fetchall()
+        match = next((row for row in open_items if row["matches"] and receipt
+                      and row["need_type"] == AttentionNeed.RESULT_UNKNOWN.value
+                      and (attention_id is None or str(row["id"]) == attention_id)), None)
+        if match is None or any(row["blocking"] and row["id"] != match["id"] for row in open_items):
+            raise ValueError("reconciliation_blocked")
+        answer = {**receipt, "state": "confirmed"}
+        cursor.execute("UPDATE control_attentions SET state='answered', answer=%s, "
+                       "updated_at=now() WHERE id=%s AND tenant_id=%s",
+                       (Jsonb(answer), match["id"], tenant_id))
+        self._append_event(cursor, tenant_id, ticket_id, "attention_answered", {
+            "attention_id": str(match["id"]), "need_type": match["need_type"], "answer": answer})
+
     def mark_execution(self, ctx: TenantContext, *, ticket_id: str, stage: str,
                        reason: str | None = None) -> dict:
         """Move a task through executing / verifying / completed.
@@ -1391,13 +1790,39 @@ class ControlEngine:
         ctx.assert_tenant(ctx.tenant_id)
         with self.store.transaction() as cursor:
             self._authorize(cursor, ctx)
+            ticket = cursor.execute(
+                "SELECT state, stop_reason FROM control_tickets WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                (ctx.tenant_id, ticket_id)).fetchone()
             attention = cursor.execute(
-                "SELECT id FROM control_attentions WHERE tenant_id=%s AND ticket_id=%s "
+                "SELECT id, detail FROM control_attentions WHERE tenant_id=%s AND ticket_id=%s "
                 "AND need_type IN ('failure','budget','rule','system') AND state='open' "
                 "ORDER BY created_at LIMIT 1 FOR UPDATE",
                 (ctx.tenant_id, ticket_id)).fetchone()
             if attention is None:
                 raise ControlNotFound("failure_attention_missing")
+            if ticket and ticket["stop_reason"] == "replacement_evidence_needed":
+                verify_id = (attention["detail"] or {}).get("verify_effect_id")
+                other_blocker = cursor.execute(
+                    "SELECT 1 FROM control_attentions WHERE tenant_id=%s AND ticket_id=%s "
+                    "AND state='open' AND blocking AND id<>%s LIMIT 1",
+                    (ctx.tenant_id, ticket_id, attention["id"])).fetchone()
+                if not verify_id or other_blocker or ticket["state"] != TicketState.BLOCKED.value:
+                    raise StateTransitionRejected("verification_blocked", "Other blockers prevent verification")
+                job = cursor.execute(
+                    "UPDATE control_effects SET state='pending', available_at=now(), lease_owner=NULL, "
+                    "lease_expires_at=NULL, fencing_token=NULL, updated_at=now() "
+                    "WHERE tenant_id=%s AND ticket_id=%s AND id=%s AND state='failed' "
+                    "AND kind=%s AND payload->>'plan_id'=%s RETURNING id",
+                    (ctx.tenant_id, ticket_id, verify_id, EffectKind.VERIFY_EXECUTION.value,
+                     str((attention["detail"] or {}).get("plan_id")))).fetchone()
+                if job is None:
+                    raise StateTransitionRejected("verification_not_ready", "Verification is not ready to retry")
+                cursor.execute("UPDATE control_attentions SET state='answered', answer=%s, "
+                               "updated_at=now() WHERE tenant_id=%s AND id=%s",
+                               (Jsonb({"action": "recheck"}), ctx.tenant_id, attention["id"]))
+                self._record_transition(cursor, ctx.tenant_id, ticket_id, ticket["state"],
+                                        TicketState.VERIFYING.value, "replacement_evidence_recheck")
+                return 1
             cursor.execute(
                 "UPDATE control_attentions SET state='answered', answer=%s, updated_at=now() "
                 "WHERE tenant_id=%s AND id=%s",

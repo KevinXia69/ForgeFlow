@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from forgeflow.investigation.sources import collect_pages
+from forgeflow.investigation.sources import collect_pages, related
 
 
 def trusted_event(value: dict) -> dict:
@@ -148,7 +148,6 @@ def _cancellation_clause(text, supplier):
 
 def bind_event(event, source, supplier, supply, product, remember):
     """Return a safe error code or None, based solely on visible business facts."""
-    from forgeflow.investigation.evidence import related
     text, anchors, error = _cancellation_clause(trusted_event(event)["text"], supplier)
     if error:
         return error

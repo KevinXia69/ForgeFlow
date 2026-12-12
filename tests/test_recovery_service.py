@@ -396,20 +396,49 @@ def test_recovery_bundle_packages_the_gate_modules_and_imports(tmp_path):
     assert "forgeflow/approval.py" in record["files_sha256"]
     assert "forgeflow/contract.py" in record["files_sha256"]
     assert "forgeflow/executor/protocol.py" in record["files_sha256"]
+    assert "forgeflow/recovery/wire.py" in record["files_sha256"]
     assert "forgeflow/recovery/index.py" in record["files_sha256"]
     extracted = tmp_path / "bundle"
     with tarfile.open(archive) as handle:
         handle.extractall(extracted, filter="data")
+    planner = extracted / "planner"
+    # -I also ignores any ambient PYTHONPATH pointing at the host checkout.
     imported = subprocess.run(
-        [sys.executable, "-c",
-         "import forgeflow.recovery.service, forgeflow.approval, forgeflow.contract, "
-         "forgeflow.recovery.client, forgeflow.recovery.index, forgeflow.executor.protocol, "
-         "forgeflow.executor.peer, forgeflow.executor.bootstrap, "
-         "forgeflow.executor.daemon, forgeflow.executor.handlers, "
-         "forgeflow.executor.main, forgeflow.odoo_credentials"],
-        cwd=extracted, env={"PYTHONPATH": str(extracted)}, capture_output=True, text=True,
+        [sys.executable, "-I", "-c", """
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, os.getcwd())
+from forgeflow.recovery import compatibility, change_set
+assert 'forgeflow.recovery.service' not in sys.modules
+assert 'ortools' not in sys.modules
+from forgeflow.recovery import service, client, index
+from forgeflow.executor import protocol, peer, bootstrap, daemon, handlers, main
+from forgeflow import approval, contract, odoo_credentials
+for name, module in sys.modules.items():
+    if name == 'forgeflow' or name.startswith('forgeflow.'):
+        assert Path(module.__file__).is_relative_to(os.getcwd()), (name, module.__file__)
+"""],
+        cwd=planner, capture_output=True, text=True,
     )
     assert imported.returncode == 0, imported.stderr
+    assert service.verify_sources(planner) == record
+    layout = record.pop("recovery_source_layout")
+    (planner / "provenance.json").write_text(json.dumps(record))
+    with pytest.raises(service.RecoveryError, match="invalid_source_manifest"):
+        service.verify_sources(planner)
+    # A package containing the shared wire contract cannot pose as the previous layout.
+    record["recovery_source_layout"] = 2
+    (planner / "provenance.json").write_text(json.dumps(record))
+    with pytest.raises(service.RecoveryError, match="invalid_source_manifest"):
+        service.verify_sources(planner)
+    record["recovery_source_layout"] = layout
+    for required in ("forgeflow/recovery/change_set_mapping.py", "forgeflow/recovery/wire.py"):
+        checksum = record["files_sha256"].pop(required)
+        (planner / "provenance.json").write_text(json.dumps(record))
+        with pytest.raises(service.RecoveryError, match="incomplete_source_manifest"):
+            service.verify_sources(planner)
+        record["files_sha256"][required] = checksum
 
 
 def test_cli_apply_requires_an_explicit_autonomous_flag(capsys):

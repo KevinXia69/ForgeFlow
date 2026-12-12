@@ -95,15 +95,20 @@ jobs:
           tests/api/test_api_model_connections.py tests/api/test_hosted_security.py
           tests/test_reference_facts.py tests/test_dsh_environment.py tests/test_dsh_reasoning.py
           --junitxml=installer-source.xml
+      - name: Verify direct workspaces, legacy sessions and recovery planning
+        run: >-
+          uv run --frozen --extra planning pytest -q
+          tests/api/test_browser_workspace.py tests/api/test_session_logout.py
+          tests/test_replacement_planner.py --junitxml=installer-workspaces.xml
       - name: Require source checks without skips
         run: |
           uv run python - <<'PY'
           import xml.etree.ElementTree as ET
-          root = ET.parse('installer-source.xml').getroot()
-          cases = list(root.iter('testcase'))
-          assert cases
-          assert not any(child.tag in {'skipped', 'failure', 'error'} for case in cases for child in case)
-          print(f'{len(cases)} source/setup tests passed without skips')
+          for report in ('installer-source.xml', 'installer-workspaces.xml'):
+              cases = list(ET.parse(report).iter('testcase'))
+              assert cases
+              assert not any(child.tag in {'skipped', 'failure', 'error'} for case in cases for child in case)
+              print(f'{report} {len(cases)} tests passed without skips')
           PY
       - name: Install and build the actual public frontend
         working-directory: web
@@ -117,6 +122,11 @@ jobs:
           FORGEFLOW_TEST_PYTHON: ${{ github.workspace }}/.venv/bin/python
           CHROME_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
         run: node tests/browser/local-setup.mjs
+      - name: Verify direct browser entry, refresh and workspace isolation
+        env:
+          FORGEFLOW_TEST_PYTHON: ${{ github.workspace }}/.venv/bin/python
+          CHROME_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: node web/e2e/direct-workspace.mjs
       - name: Verify optional model settings without changing the platform default
         env:
           CHROME_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
@@ -126,5 +136,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: installer-source-and-setup
-          path: installer-source.xml
+          path: |
+            installer-source.xml
+            installer-workspaces.xml
           if-no-files-found: warn

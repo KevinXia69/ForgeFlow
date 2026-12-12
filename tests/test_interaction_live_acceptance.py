@@ -10,9 +10,9 @@ import pytest
 from test_continuation_default_strategy import configured as _configured
 
 from forgeflow.contract import contract_from_payload
-from forgeflow.investigation import runtime
+from forgeflow.api import continuation_workbench as runtime
 from forgeflow.investigation.cases import CaseLimits
-from forgeflow.investigation.host import ContinuationHost
+from forgeflow.product.continuation_host import ContinuationHost
 from forgeflow.recovery.storage import atomic_json, digest, read_json
 
 ROOT = Path(__file__).resolve().parents[1]

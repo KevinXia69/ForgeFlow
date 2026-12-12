@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from forgeflow.superagent import (
     TenantError,
     ToolScope,
     WebSearchToolBox,
+    WorkerError,
     investigation_tool_specs,
 )
 from forgeflow.superagent.identity import ObjectScope
@@ -132,6 +134,10 @@ def test_knowledge_box_returns_citations_from_the_server_scope() -> None:
     result = box.call("knowledge_search", {"query": "contract clause"}, scope=_scope())
     assert captured["scope"] is scope
     assert result["citations"] == ["document://contract.pdf#pdf:p3:l4"]
+    # A pre-bound callback has no live document catalogue for a scoped job.
+    with pytest.raises(WorkerError, match="knowledge_unavailable"):
+        box.call("knowledge_search", {"query": "contract clause"},
+                 scope=replace(_scope(), knowledge_scopes=frozenset()))
 
 
 def test_composite_box_rejects_a_duplicate_tool_name() -> None:
@@ -230,7 +236,21 @@ def test_an_ambiguous_reference_is_not_read_and_offers_its_candidates() -> None:
                       scope=_scope(object_refs={"purchase.order:1", "purchase.order:2"}))
     assert result["result"]["status"] == "ambiguous"
     assert len(result["result"]["candidates"]) == 2
+    restricted = box.call("odoo_read", {"reference": "PO-1", "fields": ["id"]},
+                          scope=_scope(object_refs={"purchase.order:2"}))
+    assert [row["id"] for row in restricted["result"]["candidates"]] == [2]
     assert Adapter.reads == 0
+
+
+def test_empty_scope_stops_reference_lookup_before_it_reaches_odoo() -> None:
+    class Resolver:
+        def resolve(self, reference):
+            pytest.fail("the reference resolver must not query Odoo")
+
+    box = OdooReadToolBox(None, resolver=Resolver())
+    with pytest.raises(WorkerError, match="tool_object_scope_denied"):
+        box.call("odoo_read", {"reference": "PO-1", "fields": ["id"]},
+                 scope=_scope(object_refs=set()))
 
 
 def test_out_of_scope_is_refused_before_the_record_is_read() -> None:
