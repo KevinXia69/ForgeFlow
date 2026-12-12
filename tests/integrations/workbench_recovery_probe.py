@@ -46,8 +46,8 @@ def probe():
                       "stock.move", "stock.quant", "mrp.production"):
             # Fresh synthetic fixtures are tiny. Reaching the limit is not a
             # complete snapshot and therefore blocks this acceptance claim.
-            rows = adapter.search_read(model, [], ["id", "write_date"], limit=1000, order="id")
-            assert len(rows) < 1000
+            rows = adapter.search_read(model, [], ["id", "write_date"], limit=500, order="id")
+            assert len(rows) < 500
             result[model] = rows
         return hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
 
