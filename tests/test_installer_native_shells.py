@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -60,6 +61,16 @@ if 'forgeflow.local_workbench.setup' in cmd:
         sys.exit(0 if os.environ.get('FF_CONFIGURED') else 1)
 sys.exit(0)
 '''
+
+
+@pytest.mark.parametrize("launcher", ["Start-ForgeFlow.ps1", "Stop-ForgeFlow.ps1"])
+def test_powershell_drain_accepts_utf8_preamble_and_rejects_empty_input(launcher):
+    source = (ROOT / "installer" / launcher).read_text(encoding="utf-8")
+    [command] = re.findall(r"'supervisor','python','-c','([^']+)'", source)
+    for body, expected in [(b"raise SystemExit(0)", 0), (b"raise SystemExit(7)", 7), (b"", 1)]:
+        result = subprocess.run([sys.executable, "-c", command],
+                                input=b"\xef\xbb\xbf" + body + b"\r\n", timeout=10)
+        assert result.returncode == expected
 
 
 @pytest.fixture(params=SHELLS)

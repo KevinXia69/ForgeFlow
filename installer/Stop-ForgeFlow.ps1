@@ -22,7 +22,8 @@ $running = Invoke-Compose @('ps','--status','running','--services')
 if ($running -contains 'api') { Invoke-Compose @('stop','-t','-1','api') | Out-Host }
 if ($running -contains 'supervisor') {
     # Only the drain helper may report success. Empty or truncated stdin must fail closed.
-    Invoke-Compose -Arguments @('exec','-T','supervisor','python','-c','import sys; exec(sys.stdin.read()); sys.exit(1)') -InputFile 'drain.py' | Out-Host
+    # Let Python decode source bytes, including Windows PowerShell's UTF-8 BOM.
+    Invoke-Compose -Arguments @('exec','-T','supervisor','python','-c','import sys; exec(sys.stdin.buffer.read()); sys.exit(1)') -InputFile 'drain.py' | Out-Host
 }
 Invoke-Compose @('stop','-t','-1') | Out-Host
 Write-Host 'ForgeFlow stopped. Configuration, databases, documents and local volumes are preserved.'
