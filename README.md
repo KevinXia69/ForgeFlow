@@ -189,6 +189,11 @@ execution path. The included ERP records are synthetic, but approved actions
 operate on a real local Odoo database. This is separate from the archived example,
 which is read-only.
 
+On a fresh local installation, look up `FF-LOCAL-PO-001`. This cancelled order
+covers 12 assemblies. The warehouse holds 20 components and no finished
+assemblies, so the recovery plan can demonstrate a replacement purchase for
+all 12 units. Restarting an existing installation preserves its inventory.
+
 [Workbench guide](docs/en/workbench-guide.md) ·
 [Technical guide](docs/en/technical-guide.md) ·
 [Capability boundaries](docs/en/current-capabilities.md)
@@ -285,6 +290,9 @@ uv run pytest -q tests/api/test_browser_workspace.py tests/test_local_installer_
 The browser checks use Chrome with synthetic data. The [installer workflow](.github/workflows/local-installer-checks.yml)
 lists the source and native launcher checks. Some research and deployment tests in `tests/`
 depend on external services or upstream fixtures distributed separately.
+In particular, `tests/test_local_workbench.py` exercises a separate research
+launcher that is absent from this distribution. Use `tests/test_local_stack_acceptance.py`
+for the installer checks and `scripts/accept_local_stack.py` for a disposable Docker run.
 
 Downloadable packages are created only after native launcher checks on Windows,
 macOS and Linux, plus real empty-stack tests on Linux amd64 and arm64. They cover

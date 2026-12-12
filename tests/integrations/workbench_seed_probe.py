@@ -41,6 +41,7 @@ def probe(odoo_env):
     assert purchase.order_line.product_id.id == sale.order_line.product_id.id
     product = purchase.order_line.product_id
     assert purchase.order_line.product_qty == sale.order_line.product_uom_qty == 12
+    assert product.qty_available == 0
     assert purchase.order_line.uom_id == product.uom_id == sale.order_line.product_uom_id
     assert product.id in record["product_ids"]
     assert odoo_env["mrp.bom"].search_count([("product_id", "=", product.id)]) == 1

@@ -157,6 +157,9 @@ Qdrant、PostgreSQL 和 Odoo 在本机运行，内部密码由安装器生成。
 Odoo；标注为历史示例的页面保持只读。自动物料替代、任意 ERP 即插即用和全工厂排程
 不属于已支持范围。[详细能力边界](docs/en/current-capabilities.md)。
 
+首次安装后，可以查询已取消的采购单 `FF-LOCAL-PO-001`。订单需要 12 件成品，仓库中有
+20 件组件，没有成品库存，恢复计划可以演示如何重新采购全部 12 件。已有安装重启后会保留原库存。
+
 ## 停止、改 Key 和升级
 
 Windows 使用 `installer/Stop-ForgeFlow.cmd`，macOS/Linux 使用 `bash installer/stop.sh`。

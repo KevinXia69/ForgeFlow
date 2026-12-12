@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,6 +104,25 @@ def test_partial_or_mutating_execution_is_not_accepted(fault):
     with pytest.raises((ValueError, AssertionError, RuntimeError)):
         module.exercise_stack(Commands(fault=fault), result, sleep=lambda _: None)
     assert result["ok"] is False and result["stage"] != "complete"
+
+
+@pytest.mark.parametrize("step", ["apply", "synthetic-credential", ["apply"]])
+def test_failed_recovery_reports_only_known_checkpoints(step):
+    commands = Commands()
+
+    def run(command, **kwargs):
+        if command[-1].endswith("workbench_recovery_probe.py"):
+            failure = {"ok": False, "stage": step, "message": "synthetic-credential"}
+            output = "FORGEFLOW_WORKBENCH_RECOVERY_PROBE=" + json.dumps(failure)
+            raise subprocess.CalledProcessError(1, command, output=output)
+        return commands(command, **kwargs)
+
+    result = {"ok": False, "checks": {}}
+    with pytest.raises(subprocess.CalledProcessError):
+        module.exercise_stack(run, result, sleep=lambda _: None)
+    assert not result["ok"]
+    assert result.get("recovery_stage") == ("apply" if step == "apply" else None)
+    assert "synthetic-credential" not in json.dumps(result)
 
 
 def test_readiness_checks_both_tls_services_without_disabling_certificate_validation():

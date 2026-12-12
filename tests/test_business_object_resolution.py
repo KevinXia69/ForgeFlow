@@ -1,6 +1,8 @@
 """R01: references resolve to real records and impact is evidence-based."""
 from __future__ import annotations
 
+import xmlrpc.client
+
 from forgeflow.integrations.odoo20.resolver import (
     DIRECT,
     POTENTIAL,
@@ -173,6 +175,18 @@ def test_a_shared_product_alone_is_not_a_direct_impact() -> None:
     # supply conflict; they are reported as uncertain, with the reason.
     assert "sale.order:301" in others
     assert all(item["reason"] for item in impact["uncertain"])
+    assert all(item["available"] == 35 and item["reserved"] == 5 for item in impact["uncertain"])
+
+
+def test_demand_without_stock_evidence_survives_the_odoo_rpc_boundary() -> None:
+    adapter = _adapter()
+    adapter.data["stock.quant"] = []
+    entries = BusinessObjectResolver(adapter).impact("PO-123")["potential"]
+    assert {row["ref"] for row in entries} == {"sale.order:301", "sale.order:302"}
+    assert all(row["reason"] == "stock_unknown" for row in entries)
+    assert all(row.get("available") is None and row.get("reserved") is None for row in entries)
+    encoded = xmlrpc.client.dumps((entries,), allow_none=False)
+    assert xmlrpc.client.loads(encoded)[0][0] == entries
 
 
 def test_an_unknown_reference_returns_no_invented_id() -> None:

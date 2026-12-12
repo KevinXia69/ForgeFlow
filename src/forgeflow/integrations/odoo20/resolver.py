@@ -376,11 +376,13 @@ class BusinessObjectResolver:
                 "quantity": demanded,
                 "unit": _display(line.get("product_uom_id")),
                 "price": line.get("price_unit"),
-                "available": available,
-                "reserved": state["reserved"] if state else None,
                 "locations": state["locations"] if state else [],
                 "observed_at": _now(),
             }
+            # Odoo XML-RPC cannot carry null quantities. Keep the explicit
+            # stock_unknown reason below and include only observed balances.
+            if state is not None:
+                entry.update(available=state["available"], reserved=state["reserved"])
             if available is not None and available >= demanded:
                 # Stock covers it: no supply conflict is demonstrated.
                 uncertain.append({**entry, "strength": UNCERTAIN,
